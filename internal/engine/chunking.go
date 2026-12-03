@@ -94,7 +94,7 @@ func isNoneFact(s string) bool {
 	return cleaned == "" || strings.EqualFold(cleaned, "none") || strings.EqualFold(cleaned, "n/a")
 }
 
-func reduceFileFacts(ctx context.Context, c llmCaller, filePath string, stepName string, items []string, cfg *config.Config, onStatus StatusFunc) (string, error) {
+func reduceFileFacts(ctx context.Context, c llmCaller, filePath, stepName string, items []string, cfg *config.Config, onStatus StatusFunc) (string, error) {
 	var validItems []string
 	for _, item := range items {
 		if !isNoneFact(item) {
@@ -214,7 +214,7 @@ func reduceItems(ctx context.Context, items []string, maxChars int, reduceFn fun
 }
 
 // chunkTextWithOverlap splits text into chunks of maxRunes length, with overlapRunes of overlap between adjacent chunks.
-func chunkTextWithOverlap(text string, maxRunes int, overlapRunes int) ([]string, error) {
+func chunkTextWithOverlap(text string, maxRunes, overlapRunes int) ([]string, error) {
 	if maxRunes <= 0 {
 		return nil, fmt.Errorf("maxRunes must be greater than 0")
 	}

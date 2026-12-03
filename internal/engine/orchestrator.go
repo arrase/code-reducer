@@ -302,7 +302,7 @@ func (o *orchestrator) RunInit(ctx context.Context, repoRoot string, cfg *config
 	return nil
 }
 
-func pruneStaleCache(repoRoot string, docsDir string, cache *MetadataCache, tree *DirNode, currentFiles map[string]string) {
+func pruneStaleCache(repoRoot, docsDir string, cache *MetadataCache, tree *DirNode, currentFiles map[string]string) {
 	for f := range cache.Files {
 		if _, exists := currentFiles[f]; !exists {
 			delete(cache.Files, f)

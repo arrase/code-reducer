@@ -215,7 +215,7 @@ code, pre, kbd, .md-typeset code {
   line-height: 1.4;
   text-decoration: none;
   white-space: nowrap;
-  transition: border-color 0.2s ease, background-color 0.2s ease, transform 0.2s ease;
+  transition: border-color 0.2s ease, background-color 0.2s ease;
 }
 
 .md-header__inner .arrase-portal-link:hover {
@@ -364,7 +364,7 @@ body[data-arrase-portal="true"] .md-header .md-search {
   color: inherit;
   position: relative;
   overflow: hidden;
-  transition: border-color 0.2s ease, background-color 0.2s ease, transform 0.2s ease, box-shadow 0.2s ease;
+  transition: border-color 0.2s ease, background-color 0.2s ease, box-shadow 0.2s ease;
   overflow-wrap: break-word;
 }
 
@@ -503,6 +503,17 @@ a.feature-card:hover .card-badge {
   background: var(--bg-surface-hover);
   color: var(--text-main);
   border-bottom: 1px solid var(--border-subtle);
+}
+
+/* Reduced-Motion Accessibility */
+@media (prefers-reduced-motion: no-preference) {
+  .md-header__inner .arrase-portal-link {
+    transition: border-color 0.2s ease, background-color 0.2s ease, transform 0.2s ease;
+  }
+
+  .md-typeset .feature-card {
+    transition: border-color 0.2s ease, background-color 0.2s ease, transform 0.2s ease, box-shadow 0.2s ease;
+  }
 }
 
 /* High-Contrast / Forced Colors Accessibility Fallback */
