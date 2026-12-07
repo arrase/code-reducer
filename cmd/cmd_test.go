@@ -175,17 +175,34 @@ func TestSetupFlowWithFakeOllama(t *testing.T) {
 	}
 }
 
-func TestGenerateSearchReadAndCacheCommands(t *testing.T) {
-	srv := newFakeOllamaServer(t)
-	defer srv.Close()
+func runRootCmd(t *testing.T, args ...string) string {
+	t.Helper()
+	var buf bytes.Buffer
+	RootCmd.SetOut(&buf)
+	RootCmd.SetArgs(args)
+	if err := RootCmd.Execute(); err != nil {
+		t.Fatalf("command %v failed: %v", args, err)
+	}
+	return buf.String()
+}
 
+func assertContainsAll(t *testing.T, got string, wants ...string) {
+	t.Helper()
+	for _, want := range wants {
+		if !strings.Contains(got, want) {
+			t.Errorf("expected output to contain %q, got:\n%s", want, got)
+		}
+	}
+}
+
+func setupTempCLIRepo(t *testing.T, ollamaURL string) string {
+	t.Helper()
 	tmp := t.TempDir()
 	initGit := exec.Command("git", "init")
 	initGit.Dir = tmp
 	if out, err := initGit.CombinedOutput(); err != nil {
 		t.Fatalf("git init failed: %v (%s)", err, string(out))
 	}
-
 	if err := os.WriteFile(filepath.Join(tmp, "go.mod"), []byte("module example.com/cli\n\ngo 1.26.11\n"), 0644); err != nil {
 		t.Fatalf("write go.mod: %v", err)
 	}
@@ -194,87 +211,33 @@ func TestGenerateSearchReadAndCacheCommands(t *testing.T) {
 	}
 	if err := config.Save(tmp, config.Config{
 		Model:     "qwen4:35b-a3b",
-		OllamaURL: srv.URL,
+		OllamaURL: ollamaURL,
 	}); err != nil {
 		t.Fatalf("save config: %v", err)
 	}
+	return tmp
+}
 
+func TestGenerateSearchReadAndCacheCommands(t *testing.T) {
+	srv := newFakeOllamaServer(t)
+	defer srv.Close()
+
+	tmp := setupTempCLIRepo(t, srv.URL)
 	chdirTemp(t, tmp)
 
-	// 1. Empty cache stats before generate.
-	var emptyStatsBuf bytes.Buffer
-	RootCmd.SetOut(&emptyStatsBuf)
-	RootCmd.SetArgs([]string{"cache", "stats"})
-	if err := RootCmd.Execute(); err != nil {
-		t.Fatalf("cache stats failed: %v", err)
-	}
-	if !strings.Contains(emptyStatsBuf.String(), "Cache is empty") {
-		t.Errorf("expected empty cache message, got:\n%s", emptyStatsBuf.String())
-	}
+	assertContainsAll(t, runRootCmd(t, "cache", "stats"), "Cache is empty")
+	assertContainsAll(t, runRootCmd(t, "generate"), "Done: wrote 4 doc(s)", "3 calls")
+	assertContainsAll(t, runRootCmd(t, "generate"), "0 calls", "module=1/1 hits")
+	assertContainsAll(t, runRootCmd(t, "search", "-p", "main.go", "-n", "3", "Generated test documentation"), "modules/root.md#purpose--responsibilities")
 
-	// 2. First generate run.
-	var genBuf1 bytes.Buffer
-	RootCmd.SetOut(&genBuf1)
-	RootCmd.SetArgs([]string{"generate"})
-	if err := RootCmd.Execute(); err != nil {
-		t.Fatalf("generate failed: %v", err)
+	readOut := runRootCmd(t, "read", "modules/root.md", "-s", "Component Roles")
+	if !strings.HasPrefix(readOut, "## Component Roles") {
+		t.Errorf("unexpected read -s prefix:\n%s", readOut)
 	}
-	if !strings.Contains(genBuf1.String(), "Done: wrote 4 doc(s)") || !strings.Contains(genBuf1.String(), "3 calls") {
-		t.Errorf("unexpected first generate output:\n%s", genBuf1.String())
-	}
+	assertContainsAll(t, readOut, "Entrypoint.")
 
-	// 3. Second generate run hits 100% disk cache.
-	var genBuf2 bytes.Buffer
-	RootCmd.SetOut(&genBuf2)
-	RootCmd.SetArgs([]string{"generate"})
-	if err := RootCmd.Execute(); err != nil {
-		t.Fatalf("second generate failed: %v", err)
-	}
-	if !strings.Contains(genBuf2.String(), "0 calls") || !strings.Contains(genBuf2.String(), "module=1/1 hits") {
-		t.Errorf("expected cached generate output:\n%s", genBuf2.String())
-	}
-
-	// 4. Search & Read (including -s flag).
-	var searchBuf bytes.Buffer
-	RootCmd.SetOut(&searchBuf)
-	RootCmd.SetArgs([]string{"search", "-p", "main.go", "-n", "3", "Generated test documentation"})
-	if err := RootCmd.Execute(); err != nil {
-		t.Fatalf("search failed: %v", err)
-	}
-	if !strings.Contains(searchBuf.String(), "modules/root.md#purpose--responsibilities") {
-		t.Errorf("expected modules/root.md section in search output:\n%s", searchBuf.String())
-	}
-
-	var readBuf bytes.Buffer
-	RootCmd.SetOut(&readBuf)
-	RootCmd.SetArgs([]string{"read", "modules/root.md", "-s", "Component Roles"})
-	if err := RootCmd.Execute(); err != nil {
-		t.Fatalf("read -s failed: %v", err)
-	}
-	if !strings.HasPrefix(readBuf.String(), "## Component Roles") || !strings.Contains(readBuf.String(), "Entrypoint.") {
-		t.Errorf("unexpected read -s output:\n%s", readBuf.String())
-	}
-
-	// 5. Cache stats populated, then cache clean.
-	var statsBuf bytes.Buffer
-	RootCmd.SetOut(&statsBuf)
-	RootCmd.SetArgs([]string{"cache", "stats"})
-	if err := RootCmd.Execute(); err != nil {
-		t.Fatalf("cache stats failed: %v", err)
-	}
-	if !strings.Contains(statsBuf.String(), "Entries: 3") {
-		t.Errorf("expected 3 cached entries in stats:\n%s", statsBuf.String())
-	}
-
-	var cleanBuf bytes.Buffer
-	RootCmd.SetOut(&cleanBuf)
-	RootCmd.SetArgs([]string{"cache", "clean"})
-	if err := RootCmd.Execute(); err != nil {
-		t.Fatalf("cache clean failed: %v", err)
-	}
-	if !strings.Contains(cleanBuf.String(), "Removed 3 cached entries.") {
-		t.Errorf("unexpected cache clean output:\n%s", cleanBuf.String())
-	}
+	assertContainsAll(t, runRootCmd(t, "cache", "stats"), "Entries: 3")
+	assertContainsAll(t, runRootCmd(t, "cache", "clean"), "Removed 3 cached entries.")
 
 	store, err := cache.Open(tmp)
 	if err != nil {

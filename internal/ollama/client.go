@@ -19,6 +19,8 @@ const (
 	responseHeaderTimeout = 5 * time.Minute
 	defaultIdleTimeout    = 2 * time.Minute
 	reloadThreshold       = 500 * time.Millisecond
+	thinkOpenTag          = "<think>"
+	thinkCloseTag         = "</think>"
 )
 
 type ChatRequest struct {
@@ -149,6 +151,54 @@ type chatChunk struct {
 }
 
 func (c *Client) Chat(ctx context.Context, req ChatRequest) (ChatResult, error) {
+	body, err := c.buildChatBody(req)
+	if err != nil {
+		return ChatResult{}, err
+	}
+
+	reqCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	httpReq, err := http.NewRequestWithContext(reqCtx, http.MethodPost, c.baseURL+"/api/chat", bytes.NewReader(body))
+	if err != nil {
+		return ChatResult{}, fmt.Errorf("create /api/chat request: %w", err)
+	}
+	httpReq.Header.Set("Content-Type", "application/json")
+
+	resp, err := c.httpClient.Do(httpReq)
+	if err != nil {
+		return ChatResult{}, fmt.Errorf("ollama /api/chat request failed: %w", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		return ChatResult{}, fmt.Errorf("ollama /api/chat returned status %d: %s", resp.StatusCode, readErrorBody(resp.Body))
+	}
+
+	content, thinking, stats, err := c.readChatStream(ctx, cancel, resp.Body)
+	if err != nil {
+		return ChatResult{}, err
+	}
+
+	c.recordStats(stats)
+	content, thinking = mergeLeakedThinking(content, thinking)
+
+	if strings.TrimSpace(content) == "" && stats.DoneReason == "length" {
+		return ChatResult{}, fmt.Errorf(
+			"ollama response exhausted context/output budget (done_reason=length, eval_tokens=%d, thinking_chars=%d) with empty content; increase num_ctx or lower reasoning effort",
+			stats.EvalTokens,
+			len(thinking),
+		)
+	}
+
+	return ChatResult{
+		Content:  content,
+		Thinking: thinking,
+		Stats:    stats,
+	}, nil
+}
+
+func (c *Client) buildChatBody(req ChatRequest) ([]byte, error) {
 	messages := make([]chatMessage, 0, 2)
 	if req.System != "" {
 		messages = append(messages, chatMessage{Role: "system", Content: req.System})
@@ -176,28 +226,12 @@ func (c *Client) Chat(ctx context.Context, req ChatRequest) (ChatResult, error) 
 
 	body, err := json.Marshal(payload)
 	if err != nil {
-		return ChatResult{}, fmt.Errorf("marshal /api/chat request: %w", err)
+		return nil, fmt.Errorf("marshal /api/chat request: %w", err)
 	}
+	return body, nil
+}
 
-	reqCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
-
-	httpReq, err := http.NewRequestWithContext(reqCtx, http.MethodPost, c.baseURL+"/api/chat", bytes.NewReader(body))
-	if err != nil {
-		return ChatResult{}, fmt.Errorf("create /api/chat request: %w", err)
-	}
-	httpReq.Header.Set("Content-Type", "application/json")
-
-	resp, err := c.httpClient.Do(httpReq)
-	if err != nil {
-		return ChatResult{}, fmt.Errorf("ollama /api/chat request failed: %w", err)
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		return ChatResult{}, fmt.Errorf("ollama /api/chat returned status %d: %s", resp.StatusCode, readErrorBody(resp.Body))
-	}
-
+func (c *Client) readChatStream(ctx context.Context, cancel context.CancelFunc, body io.Reader) (string, string, CallStats, error) {
 	var timedOut atomic.Bool
 	idleTimer := time.AfterFunc(c.idleTimeout, func() {
 		timedOut.Store(true)
@@ -205,84 +239,68 @@ func (c *Client) Chat(ctx context.Context, req ChatRequest) (ChatResult, error) 
 	})
 	defer idleTimer.Stop()
 
-	dec := json.NewDecoder(resp.Body)
+	dec := json.NewDecoder(body)
 	var contentBuf, thinkingBuf strings.Builder
-	var stats CallStats
-	var done bool
 
 	for {
 		var chunk chatChunk
-		err := dec.Decode(&chunk)
-		if err != nil {
-			if timedOut.Load() {
-				return ChatResult{}, fmt.Errorf("ollama stream idle timeout after %s", c.idleTimeout)
-			}
-			if ctx.Err() != nil {
-				return ChatResult{}, ctx.Err()
-			}
-			if errors.Is(err, io.EOF) {
-				break
-			}
-			return ChatResult{}, fmt.Errorf("decode /api/chat stream chunk: %w", err)
+		if err := dec.Decode(&chunk); err != nil {
+			return "", "", CallStats{}, c.classifyStreamError(ctx, &timedOut, err)
 		}
 		idleTimer.Reset(c.idleTimeout)
 
 		if chunk.Error != "" {
-			return ChatResult{}, fmt.Errorf("ollama /api/chat error: %s", chunk.Error)
+			return "", "", CallStats{}, fmt.Errorf("ollama /api/chat error: %s", chunk.Error)
 		}
 
 		contentBuf.WriteString(chunk.Message.Content)
 		thinkingBuf.WriteString(chunk.Message.Thinking)
 
 		if chunk.Done {
-			done = true
-			stats = CallStats{
-				PromptTokens:       chunk.PromptEvalCount,
-				EvalTokens:         chunk.EvalCount,
-				LoadDuration:       time.Duration(chunk.LoadDuration),
-				PromptEvalDuration: time.Duration(chunk.PromptEvalDuration),
-				EvalDuration:       time.Duration(chunk.EvalDuration),
-				DoneReason:         chunk.DoneReason,
-			}
-			break
+			return contentBuf.String(), thinkingBuf.String(), chunkCallStats(chunk), nil
 		}
 	}
+}
 
-	if !done {
-		return ChatResult{}, fmt.Errorf("ollama /api/chat stream ended unexpectedly without done signal")
+func (c *Client) classifyStreamError(ctx context.Context, timedOut *atomic.Bool, err error) error {
+	if timedOut.Load() {
+		return fmt.Errorf("ollama stream idle timeout after %s", c.idleTimeout)
 	}
-
-	c.recordStats(stats)
-
-	content := contentBuf.String()
-	thinking := thinkingBuf.String()
-	if strings.Contains(content, "<think>") || strings.Contains(content, "</think>") {
-		cleaned, leaked, stripped := stripThinkBlocks(content)
-		if stripped {
-			content = cleaned
-			if leaked != "" {
-				if thinking != "" {
-					thinking += "\n" + leaked
-				} else {
-					thinking = leaked
-				}
-			}
-		}
+	if ctx.Err() != nil {
+		return ctx.Err()
 	}
-
-	if strings.TrimSpace(content) == "" && stats.DoneReason == "length" {
-		return ChatResult{}, fmt.Errorf(
-			"ollama response exhausted context/output budget (done_reason=length, eval_tokens=%d, thinking_chars=%d) with empty content; increase num_ctx or lower reasoning effort",
-			stats.EvalTokens,
-			len(thinking),
-		)
+	if errors.Is(err, io.EOF) {
+		return fmt.Errorf("ollama /api/chat stream ended unexpectedly without done signal")
 	}
+	return fmt.Errorf("decode /api/chat stream chunk: %w", err)
+}
 
-	return ChatResult{
-		Content:  content,
-		Thinking: thinking,
-		Stats:    stats,
-	}, nil
+func chunkCallStats(chunk chatChunk) CallStats {
+	return CallStats{
+		PromptTokens:       chunk.PromptEvalCount,
+		EvalTokens:         chunk.EvalCount,
+		LoadDuration:       time.Duration(chunk.LoadDuration),
+		PromptEvalDuration: time.Duration(chunk.PromptEvalDuration),
+		EvalDuration:       time.Duration(chunk.EvalDuration),
+		DoneReason:         chunk.DoneReason,
+	}
+}
+
+func mergeLeakedThinking(content, thinking string) (string, string) {
+	if !strings.Contains(content, thinkOpenTag) && !strings.Contains(content, thinkCloseTag) {
+		return content, thinking
+	}
+	cleaned, leaked, stripped := stripThinkBlocks(content)
+	if !stripped {
+		return content, thinking
+	}
+	if leaked == "" {
+		return cleaned, thinking
+	}
+	if thinking == "" {
+		return cleaned, leaked
+	}
+	return cleaned, thinking + "\n" + leaked
 }
 
 func (c *Client) recordStats(stats CallStats) {
@@ -300,123 +318,154 @@ func (c *Client) recordStats(stats CallStats) {
 	}
 }
 
+type thinkScanner struct {
+	src         string
+	pos         int
+	inThink     bool
+	inFence     bool
+	fenceChar   byte
+	fenceLen    int
+	atLineStart bool
+	stripped    bool
+	contentBuf  strings.Builder
+	leakedBuf   strings.Builder
+	curThink    strings.Builder
+}
+
 func stripThinkBlocks(s string) (content, leaked string, stripped bool) {
-	var contentBuf, leakedBuf, curThink strings.Builder
-	inThink := false
-	inFence := false
-	var fenceChar byte
-	fenceLen := 0
-	atLineStart := true
-
-	appendLeaked := func(text string) {
-		trimmed := strings.TrimSpace(text)
-		if trimmed == "" {
-			return
-		}
-		if leakedBuf.Len() > 0 {
-			leakedBuf.WriteByte('\n')
-		}
-		leakedBuf.WriteString(trimmed)
-	}
-
-	writeTo := func(chunk string) {
-		if inThink {
-			curThink.WriteString(chunk)
-		} else {
-			contentBuf.WriteString(chunk)
-		}
-	}
-
-	for i := 0; i < len(s); {
-		if atLineStart {
-			lineEnd := strings.IndexByte(s[i:], '\n')
-			var line string
-			if lineEnd == -1 {
-				line = s[i:]
-			} else {
-				line = s[i : i+lineEnd+1]
-			}
-			trimmedLine := strings.TrimRight(line, "\r\n")
-
-			if inFence {
-				writeTo(line)
-				if isFenceClose(trimmedLine, fenceChar, fenceLen) {
-					inFence = false
-				}
-				i += len(line)
-				continue
-			}
-
-			if ch, n, ok := matchFenceOpen(trimmedLine); ok {
-				inFence = true
-				fenceChar = ch
-				fenceLen = n
-				writeTo(line)
-				i += len(line)
-				continue
-			}
-		}
-
-		if s[i] == '`' {
-			tickLen := 0
-			for i+tickLen < len(s) && s[i+tickLen] == '`' {
-				tickLen++
-			}
-			if closeIdx := findClosingBackticks(s, i+tickLen, tickLen); closeIdx != -1 {
-				spanEnd := closeIdx + tickLen
-				writeTo(s[i:spanEnd])
-				atLineStart = false
-				i = spanEnd
-				continue
-			}
-			writeTo(s[i : i+tickLen])
-			atLineStart = false
-			i += tickLen
+	sc := thinkScanner{src: s, atLineStart: true}
+	for sc.pos < len(sc.src) {
+		if sc.atLineStart && sc.consumeFenceLine() {
 			continue
 		}
-
-		if !inThink {
-			if strings.HasPrefix(s[i:], "<think>") {
-				inThink = true
-				stripped = true
-				atLineStart = false
-				i += len("<think>")
-				continue
-			}
-			if strings.HasPrefix(s[i:], "</think>") {
-				stripped = true
-				appendLeaked(contentBuf.String())
-				contentBuf.Reset()
-				atLineStart = false
-				i += len("</think>")
-				continue
-			}
-		} else if strings.HasPrefix(s[i:], "</think>") {
-			inThink = false
-			appendLeaked(curThink.String())
-			curThink.Reset()
-			atLineStart = false
-			i += len("</think>")
+		if sc.src[sc.pos] == '`' {
+			sc.consumeBackticks()
 			continue
 		}
-
-		ch := s[i]
-		if inThink {
-			curThink.WriteByte(ch)
-		} else {
-			contentBuf.WriteByte(ch)
+		if sc.consumeThinkTag() {
+			continue
 		}
-		atLineStart = ch == '\n'
-		i++
+		sc.consumeByte()
 	}
 
-	if inThink {
-		appendLeaked(curThink.String())
+	if sc.inThink {
+		sc.appendLeaked(sc.curThink.String())
 	}
-	if !stripped {
+	if !sc.stripped {
 		return s, "", false
 	}
-	return strings.TrimSpace(contentBuf.String()), strings.TrimSpace(leakedBuf.String()), true
+	return strings.TrimSpace(sc.contentBuf.String()), strings.TrimSpace(sc.leakedBuf.String()), true
+}
+
+func (sc *thinkScanner) appendLeaked(text string) {
+	trimmed := strings.TrimSpace(text)
+	if trimmed == "" {
+		return
+	}
+	if sc.leakedBuf.Len() > 0 {
+		sc.leakedBuf.WriteByte('\n')
+	}
+	sc.leakedBuf.WriteString(trimmed)
+}
+
+func (sc *thinkScanner) write(chunk string) {
+	if sc.inThink {
+		sc.curThink.WriteString(chunk)
+	} else {
+		sc.contentBuf.WriteString(chunk)
+	}
+}
+
+func (sc *thinkScanner) consumeFenceLine() bool {
+	line := currentLine(sc.src[sc.pos:])
+	trimmedLine := strings.TrimRight(line, "\r\n")
+
+	if sc.inFence {
+		sc.write(line)
+		if isFenceClose(trimmedLine, sc.fenceChar, sc.fenceLen) {
+			sc.inFence = false
+		}
+		sc.pos += len(line)
+		return true
+	}
+
+	if ch, n, ok := matchFenceOpen(trimmedLine); ok {
+		sc.inFence = true
+		sc.fenceChar = ch
+		sc.fenceLen = n
+		sc.write(line)
+		sc.pos += len(line)
+		return true
+	}
+	return false
+}
+
+func (sc *thinkScanner) consumeBackticks() {
+	tickLen := countByteRun(sc.src, sc.pos, '`')
+	end := sc.pos + tickLen
+	if closeIdx := findClosingBackticks(sc.src, end, tickLen); closeIdx != -1 {
+		end = closeIdx + tickLen
+	}
+	sc.write(sc.src[sc.pos:end])
+	sc.atLineStart = false
+	sc.pos = end
+}
+
+func (sc *thinkScanner) consumeThinkTag() bool {
+	rest := sc.src[sc.pos:]
+	if sc.inThink {
+		if !strings.HasPrefix(rest, thinkCloseTag) {
+			return false
+		}
+		sc.inThink = false
+		sc.appendLeaked(sc.curThink.String())
+		sc.curThink.Reset()
+		sc.atLineStart = false
+		sc.pos += len(thinkCloseTag)
+		return true
+	}
+	if strings.HasPrefix(rest, thinkOpenTag) {
+		sc.inThink = true
+		sc.stripped = true
+		sc.atLineStart = false
+		sc.pos += len(thinkOpenTag)
+		return true
+	}
+	if strings.HasPrefix(rest, thinkCloseTag) {
+		sc.stripped = true
+		sc.appendLeaked(sc.contentBuf.String())
+		sc.contentBuf.Reset()
+		sc.atLineStart = false
+		sc.pos += len(thinkCloseTag)
+		return true
+	}
+	return false
+}
+
+func (sc *thinkScanner) consumeByte() {
+	ch := sc.src[sc.pos]
+	if sc.inThink {
+		sc.curThink.WriteByte(ch)
+	} else {
+		sc.contentBuf.WriteByte(ch)
+	}
+	sc.atLineStart = ch == '\n'
+	sc.pos++
+}
+
+func currentLine(s string) string {
+	if idx := strings.IndexByte(s, '\n'); idx != -1 {
+		return s[:idx+1]
+	}
+	return s
+}
+
+func countByteRun(s string, pos int, ch byte) int {
+	n := 0
+	for pos+n < len(s) && s[pos+n] == ch {
+		n++
+	}
+	return n
 }
 
 func findClosingBackticks(s string, start, tickLen int) int {
@@ -424,18 +473,15 @@ func findClosingBackticks(s string, start, tickLen int) int {
 		if s[j] == '\n' && isBlankLineAfter(s, j+1) {
 			return -1
 		}
-		if s[j] == '`' {
-			run := 0
-			for j+run < len(s) && s[j+run] == '`' {
-				run++
-			}
-			if run == tickLen {
-				return j
-			}
-			j += run
+		if s[j] != '`' {
+			j++
 			continue
 		}
-		j++
+		run := countByteRun(s, j, '`')
+		if run == tickLen {
+			return j
+		}
+		j += run
 	}
 	return -1
 }
@@ -460,10 +506,7 @@ func matchFenceOpen(line string) (byte, int, bool) {
 		return 0, 0, false
 	}
 	ch := line[i]
-	n := 0
-	for i+n < len(line) && line[i+n] == ch {
-		n++
-	}
+	n := countByteRun(line, i, ch)
 	if n < 3 {
 		return 0, 0, false
 	}
@@ -475,10 +518,7 @@ func matchFenceOpen(line string) (byte, int, bool) {
 
 func isFenceClose(line string, ch byte, minLen int) bool {
 	i := skipIndent(line)
-	n := 0
-	for i+n < len(line) && line[i+n] == ch {
-		n++
-	}
+	n := countByteRun(line, i, ch)
 	if n < minLen {
 		return false
 	}

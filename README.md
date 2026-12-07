@@ -145,7 +145,7 @@ CLI Flags  >  Environment Variables  >  .code-reducer.yaml  >  Built-in Defaults
 | Field (`.code-reducer.yaml`) | CLI Flag | Environment Variable | Default | Notes |
 | :--- | :--- | :--- | :--- | :--- |
 | `model` | `--model` | `CODE_REDUCER_MODEL` | `""` | Required to run `generate`. |
-| `ollama_url` | `--ollama-url` | `CODE_REDUCER_OLLAMA_URL` (`OLLAMA_HOST` fallback) | `http://localhost:11434` | Auto-prepends `http://` when scheme is omitted. |
+| `ollama_url` | `--ollama-url` | `CODE_REDUCER_OLLAMA_URL` (`OLLAMA_HOST` fallback) | `http://localhost:11434` | Auto-prepends `http://` for loopback hosts or `https://` for remote hosts when scheme is omitted. |
 | `num_ctx` | `--num-ctx` | `CODE_REDUCER_NUM_CTX` | `auto` | `auto` uses Modelfile `num_ctx` or `min(32768, max_context)` (fallback `8192`); also accepts `max` or positive integer. |
 | `keep_alive` | — | `CODE_REDUCER_KEEP_ALIVE` | `10m` | Sent on every `/api/chat` request to keep the model warm in memory. |
 | `reasoning_effort` | `--effort` | `CODE_REDUCER_REASONING_EFFORT` | `low` | Resolved against `/api/show` `thinking.values` for Stage 2 & Stage 3. |

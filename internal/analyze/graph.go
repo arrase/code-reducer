@@ -30,30 +30,38 @@ func resolveDependencies(snap *RepoSnapshot) {
 	}
 
 	for _, mod := range snap.Modules {
-		deps := make(map[string]bool)
-		extDeps := make(map[string]bool)
-
-		for _, f := range mod.Files {
-			for _, imp := range f.Imports {
-				if target, ok := resolveInternalImport(snap, mod.Path, f.Language, imp); ok {
-					if target != mod.Path {
-						deps[target] = true
-						usedBySets[target][mod.Path] = true
-					}
-					continue
-				}
-				if ext, ok := classifyExternalImport(f.Language, imp); ok {
-					extDeps[ext] = true
-				}
-			}
-		}
-
-		mod.DependsOn = sortedKeys(deps)
-		mod.ExternalDeps = sortedKeys(extDeps)
+		resolveModuleDependencies(snap, mod, usedBySets)
 	}
 
 	for _, mod := range snap.Modules {
 		mod.UsedBy = sortedKeys(usedBySets[mod.Path])
+	}
+}
+
+func resolveModuleDependencies(snap *RepoSnapshot, mod *Module, usedBySets map[string]map[string]bool) {
+	deps := make(map[string]bool)
+	extDeps := make(map[string]bool)
+
+	for i := range mod.Files {
+		recordFileDependencies(snap, mod.Path, &mod.Files[i], deps, extDeps, usedBySets)
+	}
+
+	mod.DependsOn = sortedKeys(deps)
+	mod.ExternalDeps = sortedKeys(extDeps)
+}
+
+func recordFileDependencies(snap *RepoSnapshot, modPath string, f *FileInfo, deps, extDeps map[string]bool, usedBySets map[string]map[string]bool) {
+	for _, imp := range f.Imports {
+		if target, ok := resolveInternalImport(snap, modPath, f.Language, imp); ok {
+			if target != modPath {
+				deps[target] = true
+				usedBySets[target][modPath] = true
+			}
+			continue
+		}
+		if ext, ok := classifyExternalImport(f.Language, imp); ok {
+			extDeps[ext] = true
+		}
 	}
 }
 
@@ -157,34 +165,16 @@ func classifyExternalImport(lang, imp string) (string, bool) {
 func topoSortModules(modules []*Module) []*Module {
 	byPath := make(map[string]*Module, len(modules))
 	inDegree := make(map[string]int, len(modules))
+	remaining := make(map[string]bool, len(modules))
 	for _, m := range modules {
 		byPath[m.Path] = m
 		inDegree[m.Path] = len(m.DependsOn)
-	}
-
-	remaining := make(map[string]bool, len(modules))
-	for _, m := range modules {
 		remaining[m.Path] = true
 	}
 
 	ordered := make([]*Module, 0, len(modules))
 	for len(ordered) < len(modules) {
-		var ready []string
-		for p := range remaining {
-			if inDegree[p] == 0 {
-				ready = append(ready, p)
-			}
-		}
-
-		var nextPath string
-		if len(ready) > 0 {
-			sort.Strings(ready)
-			nextPath = ready[0]
-		} else {
-			// Cycle fallback: pick lowest (inDegree, Path) deterministically.
-			nextPath = pickCycleBreaker(remaining, inDegree)
-		}
-
+		nextPath := nextTopoModule(remaining, inDegree)
 		delete(remaining, nextPath)
 		mod := byPath[nextPath]
 		ordered = append(ordered, mod)
@@ -197,6 +187,21 @@ func topoSortModules(modules []*Module) []*Module {
 	}
 
 	return ordered
+}
+
+func nextTopoModule(remaining map[string]bool, inDegree map[string]int) string {
+	var ready []string
+	for p := range remaining {
+		if inDegree[p] == 0 {
+			ready = append(ready, p)
+		}
+	}
+	if len(ready) > 0 {
+		sort.Strings(ready)
+		return ready[0]
+	}
+	// Cycle fallback: pick lowest (inDegree, Path) deterministically.
+	return pickCycleBreaker(remaining, inDegree)
 }
 
 func pickCycleBreaker(remaining map[string]bool, inDegree map[string]int) string {
@@ -230,16 +235,8 @@ func formatModuleStaticFacts(mod *Module) string {
 		fmt.Fprintf(&b, "- %s (%s, %d lines)\n", f.BaseName, f.Language, f.LineCount)
 	}
 
-	if len(mod.DependsOn) > 0 {
-		fmt.Fprintf(&b, "Depends On: %s\n", strings.Join(mod.DependsOn, ", "))
-	} else {
-		b.WriteString("Depends On: none\n")
-	}
-	if len(mod.UsedBy) > 0 {
-		fmt.Fprintf(&b, "Used By: %s\n", strings.Join(mod.UsedBy, ", "))
-	} else {
-		b.WriteString("Used By: none\n")
-	}
+	fmt.Fprintf(&b, "Depends On: %s\n", joinOrNone(mod.DependsOn))
+	fmt.Fprintf(&b, "Used By: %s\n", joinOrNone(mod.UsedBy))
 	if len(mod.ExternalDeps) > 0 {
 		fmt.Fprintf(&b, "External Dependencies: %s\n", strings.Join(mod.ExternalDeps, ", "))
 	}
@@ -263,41 +260,58 @@ func formatRepoMap(snap *RepoSnapshot) string {
 	fmt.Fprintf(&b, "Modules (%d):\n", len(snap.Modules))
 
 	for _, mod := range snap.Modules {
-		fileNames := make([]string, len(mod.Files))
-		for i, f := range mod.Files {
-			fileNames[i] = f.BaseName
-		}
-		fileSummary := strings.Join(fileNames, ", ")
-		if len(fileNames) > maxRepoMapFilesPerModule {
-			extra := len(fileNames) - maxRepoMapFilesPerModule
-			fileSummary = fmt.Sprintf("%s (+%d more)", strings.Join(fileNames[:maxRepoMapFilesPerModule], ", "), extra)
-		}
-
-		fileLabel := "files"
-		if len(fileNames) == 1 {
-			fileLabel = "file"
-		}
-		testSuffix := ""
-		if mod.TestFileCount == 1 {
-			testSuffix = "; 1 test"
-		} else if mod.TestFileCount > 1 {
-			testSuffix = fmt.Sprintf("; %d tests", mod.TestFileCount)
-		}
-
-		deps := "none"
-		if len(mod.DependsOn) > 0 {
-			deps = strings.Join(mod.DependsOn, ", ")
-		}
-		usedBy := "none"
-		if len(mod.UsedBy) > 0 {
-			usedBy = strings.Join(mod.UsedBy, ", ")
-		}
-
-		fmt.Fprintf(&b, "- %s [%s] (%d %s: %s%s) | deps: %s | used by: %s\n",
-			mod.Path, mod.DocPath, len(fileNames), fileLabel, fileSummary, testSuffix, deps, usedBy)
+		b.WriteString(formatRepoMapLine(mod))
+		b.WriteByte('\n')
 	}
 
 	return strings.TrimSpace(b.String())
+}
+
+func formatRepoMapLine(mod *Module) string {
+	fileLabel := "files"
+	if len(mod.Files) == 1 {
+		fileLabel = "file"
+	}
+	return fmt.Sprintf("- %s [%s] (%d %s: %s%s) | deps: %s | used by: %s",
+		mod.Path,
+		mod.DocPath,
+		len(mod.Files),
+		fileLabel,
+		summarizeModuleFiles(mod.Files),
+		formatTestSuffix(mod.TestFileCount),
+		joinOrNone(mod.DependsOn),
+		joinOrNone(mod.UsedBy),
+	)
+}
+
+func summarizeModuleFiles(files []FileInfo) string {
+	fileNames := make([]string, len(files))
+	for i, f := range files {
+		fileNames[i] = f.BaseName
+	}
+	if len(fileNames) > maxRepoMapFilesPerModule {
+		extra := len(fileNames) - maxRepoMapFilesPerModule
+		return fmt.Sprintf("%s (+%d more)", strings.Join(fileNames[:maxRepoMapFilesPerModule], ", "), extra)
+	}
+	return strings.Join(fileNames, ", ")
+}
+
+func formatTestSuffix(count int) string {
+	switch {
+	case count == 1:
+		return "; 1 test"
+	case count > 1:
+		return fmt.Sprintf("; %d tests", count)
+	default:
+		return ""
+	}
+}
+
+func joinOrNone(items []string) string {
+	if len(items) == 0 {
+		return "none"
+	}
+	return strings.Join(items, ", ")
 }
 
 func buildDependencyMermaid(modules []*Module) string {

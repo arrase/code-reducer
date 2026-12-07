@@ -48,6 +48,8 @@ func (f *fakeChatClient) Stats() ollama.RunStats {
 	return stats
 }
 
+const testModelName = "test-model:latest"
+
 func writeTestFile(t *testing.T, root, rel, content string) {
 	t.Helper()
 	full := filepath.Join(root, filepath.FromSlash(rel))
@@ -59,9 +61,23 @@ func writeTestFile(t *testing.T, root, rel, content string) {
 	}
 }
 
+func assertContains(t *testing.T, got, want, msg string) {
+	t.Helper()
+	if !strings.Contains(got, want) {
+		t.Errorf("%s: missing %q in:\n%s", msg, want, got)
+	}
+}
+
+func assertNotContains(t *testing.T, got, unwanted, msg string) {
+	t.Helper()
+	if strings.Contains(got, unwanted) {
+		t.Errorf("%s: unexpected %q in:\n%s", msg, unwanted, got)
+	}
+}
+
 func testModelProfile(numCtx int) *ollama.ModelProfile {
 	return &ollama.ModelProfile{
-		Name:         "test-model:latest",
+		Name:         testModelName,
 		Capabilities: []string{"completion", "thinking"},
 		Thinking: &ollama.ThinkingConfig{
 			Values: []ollama.ThinkValue{
@@ -105,7 +121,7 @@ func TestSystemPromptAndPrefixBuilders(t *testing.T) {
 	archMsg := BuildGlobalUserMessage(globalCtx, DefaultArchitecturePrompt)
 	qsMsg := BuildGlobalUserMessage(globalCtx, DefaultQuickstartPrompt)
 
-	expectedPrefix := globalCtx + "\n---\n"
+	expectedPrefix := globalCtx + promptSectionSeparator
 	if !strings.HasPrefix(archMsg, expectedPrefix) || !strings.HasPrefix(qsMsg, expectedPrefix) {
 		t.Fatalf("Stage 3 user messages must share byte-identical GlobalProjectContext prefix")
 	}
@@ -204,38 +220,40 @@ Coordinates deterministic analysis and staged LLM synthesis.
 Should be stripped and replaced deterministically.
 `
 
+	verifyRenderedModuleDoc(t, mod, llmBody)
+	purpose := verifyModuleCapsules(t, mod, llmBody)
+	verifyArchAndIndexDocs(t, mod, purpose)
+	verifySyncAgentsMD(t)
+}
+
+func verifyRenderedModuleDoc(t *testing.T, mod *analyze.Module, llmBody string) {
+	t.Helper()
 	rendered := RenderModuleDoc(mod, llmBody)
 	if strings.Count(rendered, "# Module: internal/pipeline") != 1 {
 		t.Errorf("expected single deterministic H1, got:\n%s", rendered)
 	}
-	if strings.Contains(rendered, "Accidental H1") || strings.Contains(rendered, "Should be stripped") {
-		t.Errorf("expected accidental H1 and duplicate Public API to be stripped:\n%s", rendered)
-	}
-	if !strings.Contains(rendered, "[`.`](../root.md)") || !strings.Contains(rendered, "[`internal/ollama`](ollama.md)") {
-		t.Errorf("expected relative dependency links in provenance header:\n%s", rendered)
-	}
-	if !strings.Contains(rendered, "[`cmd`](../cmd.md)") {
-		t.Errorf("expected relative Used By link:\n%s", rendered)
-	}
-	if !strings.Contains(rendered, "| `Run` | func | `func Run(a, b string) error` | `runner.go:42` |") {
-		t.Errorf("expected deterministic Public API table:\n%s", rendered)
-	}
-	if !strings.Contains(rendered, "| `Entry` | struct | ``type Entry struct { Key string `json:\"key\"` }`` | `runner.go:10` |") {
-		t.Errorf("expected double-backtick fence for struct tag signature:\n%s", rendered)
-	}
+	assertNotContains(t, rendered, "Accidental H1", "expected accidental H1 to be stripped")
+	assertNotContains(t, rendered, "Should be stripped", "expected duplicate Public API to be stripped")
+	assertContains(t, rendered, "[`.`](../root.md)", "expected relative root dependency link")
+	assertContains(t, rendered, "[`internal/ollama`](ollama.md)", "expected relative sibling dependency link")
+	assertContains(t, rendered, "[`cmd`](../cmd.md)", "expected relative Used By link")
+	assertContains(t, rendered, "| `Run` | func | `func Run(a, b string) error` | `runner.go:42` |", "expected deterministic Public API table")
+	assertContains(t, rendered, "| `Entry` | struct | ``type Entry struct { Key string `json:\"key\"` }`` | `runner.go:10` |", "expected double-backtick fence for struct tag signature")
 	if got := inlineCode("`raw`"); got != "`` `raw` ``" {
 		t.Errorf("expected space-padded double-backtick span, got %q", got)
 	}
+}
 
+func verifyModuleCapsules(t *testing.T, mod *analyze.Module, llmBody string) string {
+	t.Helper()
 	purpose := ExtractModulePurpose(llmBody)
 	if purpose != "Coordinates deterministic analysis and staged LLM synthesis." {
 		t.Errorf("unexpected purpose: %q", purpose)
 	}
 
 	capsule := ExtractModuleCapsule(mod, llmBody)
-	if !strings.Contains(capsule, "Files: internal/pipeline/runner.go") || !strings.Contains(capsule, "runner.go") {
-		t.Errorf("unexpected capsule:\n%s", capsule)
-	}
+	assertContains(t, capsule, "Files: internal/pipeline/runner.go", "unexpected capsule files")
+	assertContains(t, capsule, "runner.go", "unexpected capsule roles")
 
 	// Verify Stage 3 capsule preserves full Component Roles and Invariants beyond Stage 2 dep cap.
 	longRoles := strings.Repeat("- `file.go`: Handles a detailed CLI subcommand and flag contract with explicit behavior.\n", 22)
@@ -244,13 +262,15 @@ Should be stripped and replaced deterministically.
 		"## Design Decisions, Invariants & Gotchas\n\n- Inline setup requires an interactive TTY.\n"
 	globalCap := ExtractModuleCapsule(mod, longBody)
 	depCap := extractDepCapsule(mod, longBody)
-	if !strings.Contains(globalCap, "Inline setup requires an interactive TTY.") {
-		t.Errorf("expected Stage 3 capsule to preserve invariants beyond 1500 runes, got len=%d:\n%s", len([]rune(globalCap)), globalCap)
-	}
+	assertContains(t, globalCap, "Inline setup requires an interactive TTY.", "expected Stage 3 capsule to preserve invariants beyond 1500 runes")
 	if len([]rune(depCap)) > maxDepCapsuleRunes {
 		t.Errorf("expected Stage 2 dep capsule <= %d runes, got %d", maxDepCapsuleRunes, len([]rune(depCap)))
 	}
+	return purpose
+}
 
+func verifyArchAndIndexDocs(t *testing.T, mod *analyze.Module, purpose string) {
+	t.Helper()
 	snap := &analyze.RepoSnapshot{
 		RepoName:          "demo",
 		ModuleRoot:        "example.com/demo",
@@ -260,16 +280,17 @@ Should be stripped and replaced deterministically.
 	}
 
 	archDoc := RenderArchitectureDoc(snap, "# Dup\n\n## Module Dependency Graph\nold\n\n## System Overview\nOverview text.")
-	if strings.Contains(archDoc, "\nold\n") || !strings.Contains(archDoc, "m0 --> m1") || !strings.Contains(archDoc, "## System Overview") {
-		t.Errorf("unexpected architecture doc:\n%s", archDoc)
-	}
+	assertNotContains(t, archDoc, "\nold\n", "duplicate dependency graph should be stripped")
+	assertContains(t, archDoc, "m0 --> m1", "expected deterministic dependency graph")
+	assertContains(t, archDoc, "## System Overview", "expected architecture overview section")
 
 	idxDoc := RenderIndexDoc(snap, map[string]string{mod.Path: purpose})
-	if !strings.Contains(idxDoc, "[modules/internal/pipeline.md](modules/internal/pipeline.md)") || !strings.Contains(idxDoc, "m0 --> m1") {
-		t.Errorf("unexpected index doc:\n%s", idxDoc)
-	}
+	assertContains(t, idxDoc, "[modules/internal/pipeline.md](modules/internal/pipeline.md)", "expected module doc link in index")
+	assertContains(t, idxDoc, "m0 --> m1", "expected dependency graph in index")
+}
 
-	// Test SyncAgentsMD idempotence and custom user content preservation.
+func verifySyncAgentsMD(t *testing.T) {
+	t.Helper()
 	tmp := t.TempDir()
 	if err := SyncAgentsMD(tmp, "wiki"); err != nil {
 		t.Fatalf("SyncAgentsMD fresh failed: %v", err)
@@ -278,9 +299,8 @@ Should be stripped and replaced deterministically.
 	if err != nil {
 		t.Fatalf("read AGENTS.md: %v", err)
 	}
-	if !strings.Contains(string(firstBytes), "wiki/index.md") || !strings.Contains(string(firstBytes), "wiki/architecture.md") {
-		t.Errorf("missing expected links in AGENTS.md:\n%s", string(firstBytes))
-	}
+	assertContains(t, string(firstBytes), "wiki/index.md", "missing index link in AGENTS.md")
+	assertContains(t, string(firstBytes), "wiki/architecture.md", "missing architecture link in AGENTS.md")
 
 	// Add custom note above managed block, then update docsDir to "docs".
 	custom := "# Custom Team Rules\n\nAlways run tests.\n\n" + string(firstBytes)
@@ -292,9 +312,9 @@ Should be stripped and replaced deterministically.
 	if err != nil {
 		t.Fatalf("read updated AGENTS.md: %v", err)
 	}
-	if !strings.Contains(string(secondBytes), "Always run tests.") || !strings.Contains(string(secondBytes), "docs/index.md") || strings.Contains(string(secondBytes), "wiki/index.md") {
-		t.Errorf("SyncAgentsMD failed to preserve user rules and update docsDir:\n%s", string(secondBytes))
-	}
+	assertContains(t, string(secondBytes), "Always run tests.", "SyncAgentsMD failed to preserve user rules")
+	assertContains(t, string(secondBytes), "docs/index.md", "SyncAgentsMD failed to update docsDir")
+	assertNotContains(t, string(secondBytes), "wiki/index.md", "SyncAgentsMD left stale docsDir link")
 }
 
 func TestFinalizeMarkdownAndPruneDocs(t *testing.T) {
@@ -340,38 +360,24 @@ flowchart TD
 `
 
 	got := FinalizeMarkdown(input, "architecture.md", "wiki", validDocs, snap)
-	if !strings.Contains(got, "[Ollama](modules/internal/ollama.md#client)") {
-		t.Errorf("expected normalized legacy README link:\n%s", got)
-	}
-	if !strings.Contains(got, "[CMD](modules/cmd.md)") {
-		t.Errorf("expected wiki/ prefix stripped:\n%s", got)
-	}
-	if strings.Contains(got, "does-not-exist.md") || !strings.Contains(got, "Ghost") {
-		t.Errorf("expected broken link stripped to plain label:\n%s", got)
-	}
-	if !strings.Contains(got, "[External](https://example.com)") {
-		t.Errorf("expected external link preserved:\n%s", got)
-	}
-	if !strings.Contains(got, "`[keep](broken.md)`") {
-		t.Errorf("expected inline code span untouched:\n%s", got)
-	}
-	if !strings.Contains(got, `A["parse(input)"] --> B[The end]`) {
-		t.Errorf("expected special-char label quoted without corrupting 'The end':\n%s", got)
-	}
-	if !strings.Contains(got, `B --> C["record visible at &lt;key&gt;.json"]`) {
-		t.Errorf("expected angle brackets inside already-quoted Mermaid label to be escaped:\n%s", got)
-	}
-	if !strings.Contains(got, `C --> D["read &lt;file&gt;"]`) {
-		t.Errorf("expected angle brackets inside unquoted Mermaid label to be quoted and escaped:\n%s", got)
-	}
-	if !strings.Contains(got, `D --> endNode[Done]`) {
-		t.Errorf("expected bare 'end' node ID rewritten to 'endNode':\n%s", got)
-	}
-	if strings.Contains(got, "notADiagram") || strings.Contains(got, "A[unclosed") {
-		t.Errorf("expected broken Mermaid blocks to be dropped:\n%s", got)
-	}
+	assertContains(t, got, "[Ollama](modules/internal/ollama.md#client)", "expected normalized legacy README link")
+	assertContains(t, got, "[CMD](modules/cmd.md)", "expected wiki/ prefix stripped")
+	assertNotContains(t, got, "does-not-exist.md", "expected broken link target stripped")
+	assertContains(t, got, "Ghost", "expected broken link label preserved")
+	assertContains(t, got, "[External](https://example.com)", "expected external link preserved")
+	assertContains(t, got, "`[keep](broken.md)`", "expected inline code span untouched")
+	assertContains(t, got, `A["parse(input)"] --> B[The end]`, "expected special-char label quoted without corrupting 'The end'")
+	assertContains(t, got, `B --> C["record visible at &lt;key&gt;.json"]`, "expected angle brackets inside already-quoted Mermaid label to be escaped")
+	assertContains(t, got, `C --> D["read &lt;file&gt;"]`, "expected angle brackets inside unquoted Mermaid label to be quoted and escaped")
+	assertContains(t, got, `D --> endNode[Done]`, "expected bare 'end' node ID rewritten to 'endNode'")
+	assertNotContains(t, got, "notADiagram", "expected invalid diagram header dropped")
+	assertNotContains(t, got, "A[unclosed", "expected unclosed Mermaid shape dropped")
 
-	// Test PruneDocs removes stale docs, empty dirs, and legacy state files.
+	verifyPruneDocs(t, validDocs)
+}
+
+func verifyPruneDocs(t *testing.T, validDocs map[string]struct{}) {
+	t.Helper()
 	tmp := t.TempDir()
 	writeTestFile(t, tmp, "wiki/.metadata.json", "{}")
 	writeTestFile(t, tmp, "wiki/.lock", "123")
@@ -395,28 +401,8 @@ flowchart TD
 }
 
 func TestRunnerEndToEndAndCaching(t *testing.T) {
-	tmp := t.TempDir()
-	writeTestFile(t, tmp, "go.mod", "module example.com/demo\n\ngo 1.26.11\n")
-	writeTestFile(t, tmp, "pkg/core/core.go", "package core\n\n// Version returns app version.\nfunc Version() string { return \"v1\" }\n")
-	writeTestFile(t, tmp, "pkg/app/app.go", "package app\n\nimport \"example.com/demo/pkg/core\"\n\nfunc Run() string { return core.Version() }\n")
-	writeTestFile(t, tmp, "main.go", "package main\n\nimport \"example.com/demo/pkg/app\"\n\nfunc main() { _ = app.Run() }\n")
-	writeTestFile(t, tmp, "wiki/.metadata.json", `{"legacy":true}`)
-	writeTestFile(t, tmp, "wiki/modules/old/README.md", "# old")
-
-	cfg := config.Default()
-	cfg.Model = "test-model:latest"
-
-	client1 := &fakeChatClient{
-		handler: func(req ollama.ChatRequest) (string, error) {
-			if strings.Contains(req.User, DefaultArchitecturePrompt) {
-				return "## System Overview\n\nDemo architecture.\n\n## Module Boundaries & Ownership\n\nClear layers.\n", nil
-			}
-			if strings.Contains(req.User, DefaultQuickstartPrompt) {
-				return "## Prerequisites & Stack\n\nGo 1.26.11.\n\n## Task Routing\n\n| Task | Source Files | Module Doc |\n| --- | --- | --- |\n| Core | `pkg/core/core.go` | [modules/pkg/core.md](modules/pkg/core.md) |\n", nil
-			}
-			return "## Purpose & Responsibilities\n\nImplements module behavior.\n\n## Key Flows & Interactions\n\nLinear execution.\n\n## Design Decisions, Invariants & Gotchas\n\n- Deterministic output.\n\n## Component Roles\n\n- `file.go`: Primary logic.\n", nil
-		},
-	}
+	tmp, cfg := setupEndToEndRepo(t)
+	client1 := newEndToEndFakeClient()
 
 	var logBuf bytes.Buffer
 	res1, err := Run(context.Background(), RunOptions{
@@ -430,21 +416,59 @@ func TestRunnerEndToEndAndCaching(t *testing.T) {
 		t.Fatalf("first Run failed: %v", err)
 	}
 
+	assertFirstRunCalls(t, res1, client1)
+	assertFirstRunArtifacts(t, tmp)
+	assertCachedRun(t, tmp, cfg)
+	assertPromptOverrideRun(t, tmp, cfg)
+	assertForceRun(t, tmp, cfg)
+}
+
+func setupEndToEndRepo(t *testing.T) (string, config.Config) {
+	t.Helper()
+	tmp := t.TempDir()
+	writeTestFile(t, tmp, "go.mod", "module example.com/demo\n\ngo 1.26.11\n")
+	writeTestFile(t, tmp, "pkg/core/core.go", "package core\n\n// Version returns app version.\nfunc Version() string { return \"v1\" }\n")
+	writeTestFile(t, tmp, "pkg/app/app.go", "package app\n\nimport \"example.com/demo/pkg/core\"\n\nfunc Run() string { return core.Version() }\n")
+	writeTestFile(t, tmp, "main.go", "package main\n\nimport \"example.com/demo/pkg/app\"\n\nfunc main() { _ = app.Run() }\n")
+	writeTestFile(t, tmp, "wiki/.metadata.json", `{"legacy":true}`)
+	writeTestFile(t, tmp, "wiki/modules/old/README.md", "# old")
+
+	cfg := config.Default()
+	cfg.Model = testModelName
+	return tmp, cfg
+}
+
+func newEndToEndFakeClient() *fakeChatClient {
+	return &fakeChatClient{
+		handler: func(req ollama.ChatRequest) (string, error) {
+			if strings.Contains(req.User, DefaultArchitecturePrompt) {
+				return "## System Overview\n\nDemo architecture.\n\n## Module Boundaries & Ownership\n\nClear layers.\n", nil
+			}
+			if strings.Contains(req.User, DefaultQuickstartPrompt) {
+				return "## Prerequisites & Stack\n\nGo 1.26.11.\n\n## Task Routing\n\n| Task | Source Files | Module Doc |\n| --- | --- | --- |\n| Core | `pkg/core/core.go` | [modules/pkg/core.md](modules/pkg/core.md) |\n", nil
+			}
+			return "## Purpose & Responsibilities\n\nImplements module behavior.\n\n## Key Flows & Interactions\n\nLinear execution.\n\n## Design Decisions, Invariants & Gotchas\n\n- Deterministic output.\n\n## Component Roles\n\n- `file.go`: Primary logic.\n", nil
+		},
+	}
+}
+
+func assertFirstRunCalls(t *testing.T, res *RunResult, client *fakeChatClient) {
+	t.Helper()
 	// Fast path: 0 Stage 1 calls, 3 module calls + 2 global calls = 5 LLM calls.
-	if res1.FileCache.Misses != 0 || res1.FileCache.Hits != 0 {
-		t.Errorf("expected Stage 1 fast-path skip, got file cache %+v", res1.FileCache)
+	if res.FileCache.Misses != 0 || res.FileCache.Hits != 0 {
+		t.Errorf("expected Stage 1 fast-path skip, got file cache %+v", res.FileCache)
 	}
-	if res1.ModuleCache.Misses != 3 || res1.GlobalCache.Misses != 2 {
-		t.Errorf("expected 3 module misses and 2 global misses, got mod=%+v global=%+v", res1.ModuleCache, res1.GlobalCache)
+	if res.ModuleCache.Misses != 3 || res.GlobalCache.Misses != 2 {
+		t.Errorf("expected 3 module misses and 2 global misses, got mod=%+v global=%+v", res.ModuleCache, res.GlobalCache)
 	}
-	if len(client1.requests) != 5 {
-		t.Fatalf("expected 5 total LLM calls, got %d", len(client1.requests))
+	if len(client.requests) != 5 {
+		t.Fatalf("expected 5 total LLM calls, got %d", len(client.requests))
 	}
 
 	// Verify KV-cache invariants: byte-identical System prompt on ALL calls,
 	// topological order in Stage 2 (pkg/core -> pkg/app -> .), and identical Stage 3 prefix.
-	sys0 := client1.requests[0].System
-	for i, req := range client1.requests {
+	sys0 := client.requests[0].System
+	for i, req := range client.requests {
 		if req.System != sys0 {
 			t.Errorf("request %d System prompt diverged from request 0", i)
 		}
@@ -452,20 +476,19 @@ func TestRunnerEndToEndAndCaching(t *testing.T) {
 			t.Errorf("request %d expected synth think 'low', got %s", i, req.Think.String())
 		}
 	}
-	if !strings.Contains(client1.requests[0].User, "Module: pkg/core") ||
-		!strings.Contains(client1.requests[1].User, "Module: pkg/app") ||
-		!strings.Contains(client1.requests[2].User, "Module: .") {
-		t.Errorf("Stage 2 did not run in topological order (pkg/core -> pkg/app -> .)")
-	}
-	archUser := client1.requests[3].User
-	qsUser := client1.requests[4].User
-	archPrefix, _, _ := strings.Cut(archUser, "\n---\n")
-	qsPrefix, _, _ := strings.Cut(qsUser, "\n---\n")
+	assertContains(t, client.requests[0].User, "Module: pkg/core", "Stage 2 call 0 topological order")
+	assertContains(t, client.requests[1].User, "Module: pkg/app", "Stage 2 call 1 topological order")
+	assertContains(t, client.requests[2].User, "Module: .", "Stage 2 call 2 topological order")
+
+	archPrefix, _, _ := strings.Cut(client.requests[3].User, promptSectionSeparator)
+	qsPrefix, _, _ := strings.Cut(client.requests[4].User, promptSectionSeparator)
 	if archPrefix != qsPrefix {
 		t.Errorf("Stage 3 architecture.md and quickstart.md did not share byte-identical GlobalProjectContext prefix")
 	}
+}
 
-	// Verify outputs written, legacy files pruned, .gitignore updated, AGENTS.md synced.
+func assertFirstRunArtifacts(t *testing.T, tmp string) {
+	t.Helper()
 	for _, rel := range []string{
 		"wiki/index.md",
 		"wiki/architecture.md",
@@ -483,58 +506,68 @@ func TestRunnerEndToEndAndCaching(t *testing.T) {
 		t.Errorf("expected legacy wiki/.metadata.json to be pruned")
 	}
 	gitignoreBytes, err := os.ReadFile(filepath.Join(tmp, ".gitignore"))
-	if err != nil || !strings.Contains(string(gitignoreBytes), ".code-reducer/") {
-		t.Errorf("expected .gitignore to include .code-reducer/, got %q (err=%v)", string(gitignoreBytes), err)
+	if err != nil {
+		t.Fatalf("read .gitignore: %v", err)
 	}
+	assertContains(t, string(gitignoreBytes), ".code-reducer/", "expected .gitignore to include .code-reducer/")
+}
 
+func assertCachedRun(t *testing.T, tmp string, cfg config.Config) {
+	t.Helper()
 	// Second run: 100% cache hits, 0 LLM calls.
-	client2 := &fakeChatClient{}
-	res2, err := Run(context.Background(), RunOptions{
+	client := &fakeChatClient{}
+	res, err := Run(context.Background(), RunOptions{
 		RepoRoot: tmp,
 		Config:   cfg,
 		Profile:  testModelProfile(32768),
-		Client:   client2,
+		Client:   client,
 	})
 	if err != nil {
 		t.Fatalf("second Run failed: %v", err)
 	}
-	if len(client2.requests) != 0 || res2.ModuleCache.Hits != 3 || res2.GlobalCache.Hits != 2 {
+	if len(client.requests) != 0 || res.ModuleCache.Hits != 3 || res.GlobalCache.Hits != 2 {
 		t.Errorf("expected 100%% cache hit on second run, got calls=%d mod=%+v global=%+v",
-			len(client2.requests), res2.ModuleCache, res2.GlobalCache)
+			len(client.requests), res.ModuleCache, res.GlobalCache)
 	}
+}
 
+func assertPromptOverrideRun(t *testing.T, tmp string, cfg config.Config) {
+	t.Helper()
 	// Edit ONLY quickstart prompt override -> ONLY quickstart.md misses!
 	cfgQuick := cfg
 	cfgQuick.Prompts.Quickstart = "Custom quickstart prompt"
-	client3 := &fakeChatClient{}
-	res3, err := Run(context.Background(), RunOptions{
+	client := &fakeChatClient{}
+	res, err := Run(context.Background(), RunOptions{
 		RepoRoot: tmp,
 		Config:   cfgQuick,
 		Profile:  testModelProfile(32768),
-		Client:   client3,
+		Client:   client,
 	})
 	if err != nil {
 		t.Fatalf("third Run failed: %v", err)
 	}
-	if len(client3.requests) != 1 || res3.ModuleCache.Hits != 3 || res3.GlobalCache.Hits != 1 || res3.GlobalCache.Misses != 1 {
+	if len(client.requests) != 1 || res.ModuleCache.Hits != 3 || res.GlobalCache.Hits != 1 || res.GlobalCache.Misses != 1 {
 		t.Errorf("expected only quickstart.md cache miss, got calls=%d mod=%+v global=%+v",
-			len(client3.requests), res3.ModuleCache, res3.GlobalCache)
+			len(client.requests), res.ModuleCache, res.GlobalCache)
 	}
+}
 
+func assertForceRun(t *testing.T, tmp string, cfg config.Config) {
+	t.Helper()
 	// Force run bypasses cache reads and invokes all 5 calls.
-	client4 := &fakeChatClient{}
-	res4, err := Run(context.Background(), RunOptions{
+	client := &fakeChatClient{}
+	res, err := Run(context.Background(), RunOptions{
 		RepoRoot: tmp,
 		Config:   cfg,
 		Force:    true,
 		Profile:  testModelProfile(32768),
-		Client:   client4,
+		Client:   client,
 	})
 	if err != nil {
 		t.Fatalf("force Run failed: %v", err)
 	}
-	if len(client4.requests) != 5 || res4.ModuleCache.Hits != 0 || res4.GlobalCache.Hits != 0 {
-		t.Errorf("expected Force=true to bypass cache, got calls=%d", len(client4.requests))
+	if len(client.requests) != 5 || res.ModuleCache.Hits != 0 || res.GlobalCache.Hits != 0 {
+		t.Errorf("expected Force=true to bypass cache, got calls=%d", len(client.requests))
 	}
 }
 
@@ -553,7 +586,7 @@ func TestRunnerOversizedStage1Batching(t *testing.T) {
 	writeTestFile(t, tmp, "small/small.go", "package small\n\nfunc Ok() {}\n")
 
 	cfg := config.Default()
-	cfg.Model = "test-model:latest"
+	cfg.Model = testModelName
 
 	client := &fakeChatClient{}
 	// Small NumCtx forces big/ into Stage 1 (with multi-chunk split + consolidation) while small/ takes fast path.

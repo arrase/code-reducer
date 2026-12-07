@@ -16,7 +16,12 @@ import (
 	"github.com/arrase/code-reducer/internal/tools"
 )
 
-const SchemaVersion = "v2"
+const (
+	SchemaVersion       = "v2"
+	indexDocName        = "index.md"
+	architectureDocName = "architecture.md"
+	quickstartDocName   = "quickstart.md"
+)
 
 // ChatClient is the minimal Ollama chat interface required by the pipeline runner.
 type ChatClient interface {
@@ -53,21 +58,56 @@ type RunResult struct {
 	OllamaStats  ollama.RunStats
 }
 
+type runState struct {
+	opts         RunOptions
+	out          io.Writer
+	snapshot     *analyze.RepoSnapshot
+	extractThink *ollama.ThinkValue
+	synthThink   *ollama.ThinkValue
+	client       ChatClient
+	store        *cache.Store
+	res          *RunResult
+
+	sysPrompt  string
+	runtimeKey string
+
+	filePromptHash       string
+	modPromptHash        string
+	archPrompt           string
+	archPromptHash       string
+	quickstartPrompt     string
+	quickstartPromptHash string
+
+	filePrefix string
+	modPrefix  string
+	fileBudget int
+
+	needsBriefs    map[string]bool
+	oversizedCount int
+	fileBriefs     map[string]string
+
+	moduleBodies   map[string]string
+	modulePurposes map[string]string
+	depCapsules    map[string]string
+	moduleCapsules map[string]string
+	moduleRendered map[string]string
+
+	archBody string
+	qsBody   string
+}
+
+type globalDocSpec struct {
+	key        string
+	kind       string
+	target     string
+	globalCtx  string
+	taskPrompt string
+}
+
 // Run executes the unified, idempotent 5-stage documentation pipeline (Stage 0 -> Stage 4).
 func Run(ctx context.Context, opts RunOptions) (*RunResult, error) {
-	if strings.TrimSpace(opts.RepoRoot) == "" {
-		return nil, fmt.Errorf("repository root is required")
-	}
-	if strings.TrimSpace(opts.Config.DocsDir) == "" {
-		return nil, fmt.Errorf("docs_dir is required")
-	}
-	if opts.Profile == nil && strings.TrimSpace(opts.Config.Model) == "" {
-		return nil, fmt.Errorf("model is required; run 'code-reducer setup' or pass --model")
-	}
-
-	out := opts.Out
-	if out == nil {
-		out = io.Discard
+	if err := validateRunOptions(opts); err != nil {
+		return nil, err
 	}
 
 	lock, err := security.AcquireLock(opts.RepoRoot)
@@ -80,37 +120,55 @@ func Run(ctx context.Context, opts RunOptions) (*RunResult, error) {
 		return nil, fmt.Errorf("update .gitignore: %w", err)
 	}
 
-	// Stage 0: Deterministic offline static analysis.
-	snapshot, err := analyze.Analyze(opts.RepoRoot, opts.Config.DocsDir, opts.Config.Ignore)
+	st, err := newRunState(ctx, opts)
 	if err != nil {
-		return nil, fmt.Errorf("static analysis failed: %w", err)
+		return nil, err
 	}
-	if len(snapshot.Modules) == 0 {
-		return nil, fmt.Errorf("no source modules found in %s", opts.RepoRoot)
+	if err := st.runStage1(ctx); err != nil {
+		return nil, err
 	}
-	fmt.Fprintf(out, "Stage 0: analyzed %d modules (%d manifests)\n", len(snapshot.Modules), len(snapshot.Manifests))
-
-	// Inspect model profile & resolve thinking modes.
-	profile := opts.Profile
-	if profile == nil {
-		profile, err = ollama.Inspect(ctx, opts.Config.OllamaURL, opts.Config.Model, opts.Config.NumCtx, opts.Config.Sampling)
-		if err != nil {
-			return nil, fmt.Errorf("inspect model %q: %w", opts.Config.Model, err)
-		}
+	if err := st.runStage2(ctx); err != nil {
+		return nil, err
 	}
-	for _, w := range profile.Warnings {
-		fmt.Fprintf(out, "Warning: %s\n", w)
+	if err := st.runStage3(ctx); err != nil {
+		return nil, err
+	}
+	if err := st.runStage4(); err != nil {
+		return nil, err
 	}
 
-	extractThink, warn := profile.ResolveThink(opts.Config.ExtractReasoningEffort)
-	if warn != "" {
-		fmt.Fprintf(out, "Warning: %s\n", warn)
+	st.res.OllamaStats = st.client.Stats()
+	return st.res, nil
+}
+
+func validateRunOptions(opts RunOptions) error {
+	if strings.TrimSpace(opts.RepoRoot) == "" {
+		return fmt.Errorf("repository root is required")
 	}
-	synthThink, warn := profile.ResolveThink(opts.Config.ReasoningEffort)
-	if warn != "" {
-		fmt.Fprintf(out, "Warning: %s\n", warn)
+	if strings.TrimSpace(opts.Config.DocsDir) == "" {
+		return fmt.Errorf("docs_dir is required")
 	}
-	fmt.Fprintf(out, "Model: %s | think=extract:%s,synth:%s\n", profile.Summary(), extractThink.String(), synthThink.String())
+	if opts.Profile == nil && strings.TrimSpace(opts.Config.Model) == "" {
+		return fmt.Errorf("model is required; run 'code-reducer setup' or pass --model")
+	}
+	return nil
+}
+
+func newRunState(ctx context.Context, opts RunOptions) (*runState, error) {
+	out := opts.Out
+	if out == nil {
+		out = io.Discard
+	}
+
+	snapshot, err := runStage0(opts, out)
+	if err != nil {
+		return nil, err
+	}
+
+	profile, extractThink, synthThink, err := resolveModelAndThink(ctx, opts, out)
+	if err != nil {
+		return nil, err
+	}
 
 	client := opts.Client
 	if client == nil {
@@ -137,245 +195,169 @@ func Run(ctx context.Context, opts RunOptions) (*RunResult, error) {
 	archPrompt := resolvePrompt(opts.Config.Prompts.Architecture, DefaultArchitecturePrompt)
 	quickstartPrompt := resolvePrompt(opts.Config.Prompts.Quickstart, DefaultQuickstartPrompt)
 
-	filePromptHash := cache.HashStrings(filePrompt)
-	modPromptHash := cache.HashStrings(modPrompt)
-	archPromptHash := cache.HashStrings(archPrompt)
-	quickstartPromptHash := cache.HashStrings(quickstartPrompt)
-
 	filePrefix := FileBriefPrefix(filePrompt, snapshot.RepoMap)
 	modPrefix := ModulePrefix(modPrompt, snapshot.RepoMap)
-
 	fileBudget := InputBudget(profile, extractThink, sysPrompt, filePrefix)
 	modBudget := InputBudget(profile, synthThink, sysPrompt, modPrefix)
+	needsBriefs, oversizedCount := selectOversizedModules(snapshot.Modules, modBudget)
 
-	res := &RunResult{
-		Snapshot:     snapshot,
-		Profile:      profile,
-		ExtractThink: extractThink,
-		SynthThink:   synthThink,
+	modCount := len(snapshot.Modules)
+	return &runState{
+		opts:                 opts,
+		out:                  out,
+		snapshot:             snapshot,
+		extractThink:         extractThink,
+		synthThink:           synthThink,
+		client:               client,
+		store:                store,
+		sysPrompt:            sysPrompt,
+		runtimeKey:           runtimeKey,
+		filePromptHash:       cache.HashStrings(filePrompt),
+		modPromptHash:        cache.HashStrings(modPrompt),
+		archPrompt:           archPrompt,
+		archPromptHash:       cache.HashStrings(archPrompt),
+		quickstartPrompt:     quickstartPrompt,
+		quickstartPromptHash: cache.HashStrings(quickstartPrompt),
+		filePrefix:           filePrefix,
+		modPrefix:            modPrefix,
+		fileBudget:           fileBudget,
+		needsBriefs:          needsBriefs,
+		oversizedCount:       oversizedCount,
+		fileBriefs:           make(map[string]string),
+		moduleBodies:         make(map[string]string, modCount),
+		modulePurposes:       make(map[string]string, modCount),
+		depCapsules:          make(map[string]string, modCount),
+		moduleCapsules:       make(map[string]string, modCount),
+		moduleRendered:       make(map[string]string, modCount),
+		res: &RunResult{
+			Snapshot:     snapshot,
+			Profile:      profile,
+			ExtractThink: extractThink,
+			SynthThink:   synthThink,
+		},
+	}, nil
+}
+
+func runStage0(opts RunOptions, out io.Writer) (*analyze.RepoSnapshot, error) {
+	snapshot, err := analyze.Analyze(opts.RepoRoot, opts.Config.DocsDir, opts.Config.Ignore)
+	if err != nil {
+		return nil, fmt.Errorf("static analysis failed: %w", err)
+	}
+	if len(snapshot.Modules) == 0 {
+		return nil, fmt.Errorf("no source modules found in %s", opts.RepoRoot)
+	}
+	fmt.Fprintf(out, "Stage 0: analyzed %d modules (%d manifests)\n", len(snapshot.Modules), len(snapshot.Manifests))
+	return snapshot, nil
+}
+
+func resolveModelAndThink(ctx context.Context, opts RunOptions, out io.Writer) (*ollama.ModelProfile, *ollama.ThinkValue, *ollama.ThinkValue, error) {
+	profile := opts.Profile
+	if profile == nil {
+		var err error
+		profile, err = ollama.Inspect(ctx, opts.Config.OllamaURL, opts.Config.Model, opts.Config.NumCtx, opts.Config.Sampling)
+		if err != nil {
+			return nil, nil, nil, fmt.Errorf("inspect model %q: %w", opts.Config.Model, err)
+		}
 	}
 
-	// Determine which modules require Stage 1 file brief compression.
-	needsBriefs := make(map[string]bool, len(snapshot.Modules))
+	warnings := append([]string(nil), profile.Warnings...)
+	extractThink, warn := profile.ResolveThink(opts.Config.ExtractReasoningEffort)
+	if warn != "" {
+		warnings = append(warnings, warn)
+	}
+	synthThink, warn := profile.ResolveThink(opts.Config.ReasoningEffort)
+	if warn != "" {
+		warnings = append(warnings, warn)
+	}
+	for _, w := range warnings {
+		fmt.Fprintf(out, "Warning: %s\n", w)
+	}
+	fmt.Fprintf(out, "Model: %s | think=extract:%s,synth:%s\n", profile.Summary(), extractThink.String(), synthThink.String())
+	return profile, extractThink, synthThink, nil
+}
+
+func selectOversizedModules(modules []*analyze.Module, modBudget int) (map[string]bool, int) {
+	needsBriefs := make(map[string]bool, len(modules))
 	oversizedCount := 0
-	for _, mod := range snapshot.Modules {
+	for _, mod := range modules {
 		if !moduleFitsDirectlyWithDepReserve(mod, modBudget) {
 			needsBriefs[mod.Path] = true
 			oversizedCount++
 		}
 	}
-
-	// Stage 1: Consecutive file briefs ONLY for oversized modules (single extractThink setting).
-	fileBriefs := make(map[string]string)
-	if oversizedCount > 0 {
-		fmt.Fprintf(out, "Stage 1: extracting file briefs for %d oversized module(s)\n", oversizedCount)
-		for _, mod := range snapshot.Modules {
-			if !needsBriefs[mod.Path] {
-				continue
-			}
-			for _, file := range mod.Files {
-				if err := ctx.Err(); err != nil {
-					return nil, err
-				}
-				key := cache.FileBriefKey(runtimeKey, extractThink.String(), filePromptHash, file.BaseName, file.ContentHash, file.OutlineHash)
-				if !opts.Force {
-					entry, hit, err := store.Get(key)
-					if err != nil {
-						return nil, err
-					}
-					if hit {
-						res.FileCache.Hits++
-						fileBriefs[file.RelPath] = entry.Content
-						continue
-					}
-				}
-
-				res.FileCache.Misses++
-				fmt.Fprintf(out, "  [file] %s\n", file.RelPath)
-				brief, err := generateFileBrief(ctx, client, sysPrompt, filePrefix, extractThink, file, fileBudget)
-				if err != nil {
-					return nil, fmt.Errorf("file brief for %s: %w", file.RelPath, err)
-				}
-				if err := store.Put(cache.Entry{
-					Key:     key,
-					Kind:    "file",
-					Target:  file.RelPath,
-					Content: brief,
-				}); err != nil {
-					return nil, err
-				}
-				fileBriefs[file.RelPath] = brief
-			}
-		}
-	}
-
-	// Stage 2: Consecutive module docs in topological order (single synthThink setting).
-	fmt.Fprintf(out, "Stage 2: synthesizing %d module(s)\n", len(snapshot.Modules))
-	moduleBodies := make(map[string]string, len(snapshot.Modules))
-	modulePurposes := make(map[string]string, len(snapshot.Modules))
-	depCapsules := make(map[string]string, len(snapshot.Modules))
-	moduleCapsules := make(map[string]string, len(snapshot.Modules))
-	moduleRendered := make(map[string]string, len(snapshot.Modules))
-
-	for _, mod := range snapshot.Modules {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		useRaw := !needsBriefs[mod.Path]
-		inputHashes := make([]string, len(mod.Files))
-		for i, f := range mod.Files {
-			if useRaw {
-				inputHashes[i] = "src:" + f.BaseName + ":" + f.ContentHash
-			} else {
-				inputHashes[i] = "brief:" + f.BaseName + ":" + cache.HashStrings(fileBriefs[f.RelPath])
-			}
-		}
-
-		key := cache.ModuleKey(runtimeKey, synthThink.String(), modPromptHash, mod.Path, mod.StaticFactsHash, mod.DependsOn, inputHashes)
-		var body string
-		var hit bool
-		if !opts.Force {
-			entry, found, err := store.Get(key)
-			if err != nil {
-				return nil, err
-			}
-			if found {
-				hit = true
-				body = entry.Content
-				res.ModuleCache.Hits++
-			}
-		}
-
-		if !hit {
-			res.ModuleCache.Misses++
-			fmt.Fprintf(out, "  [module] %s\n", mod.Path)
-			depSummaries := make([]string, 0, len(mod.DependsOn))
-			for _, dep := range mod.DependsOn {
-				if capText := depCapsules[dep]; capText != "" {
-					depSummaries = append(depSummaries, fmt.Sprintf("#### Dependency: %s\n%s", dep, capText))
-				}
-			}
-
-			userMsg := BuildModuleUserMessage(modPrefix, mod, depSummaries, fileBriefs, useRaw)
-			chatRes, err := client.Chat(ctx, ollama.ChatRequest{
-				System: sysPrompt,
-				User:   userMsg,
-				Think:  synthThink,
-			})
-			if err != nil {
-				return nil, fmt.Errorf("synthesize module %s: %w", mod.Path, err)
-			}
-			body = strings.TrimSpace(chatRes.Content)
-			if err := store.Put(cache.Entry{
-				Key:     key,
-				Kind:    "module",
-				Target:  mod.Path,
-				Content: body,
-			}); err != nil {
-				return nil, err
-			}
-		}
-
-		moduleBodies[mod.Path] = body
-		modulePurposes[mod.Path] = ExtractModulePurpose(body)
-		depCapsules[mod.Path] = extractDepCapsule(mod, body)
-		moduleCapsules[mod.Path] = ExtractModuleCapsule(mod, body)
-		moduleRendered[mod.Path] = RenderModuleDoc(mod, body)
-	}
-
-	// Stage 3: Global docs sharing byte-identical GlobalProjectContext prefix (architecture.md -> quickstart.md).
-	fmt.Fprintf(out, "Stage 3: generating architecture.md and quickstart.md\n")
-	globalCtx := BuildGlobalProjectContext(snapshot, moduleCapsules)
-
-	moduleDocHashes := make([]string, len(snapshot.Modules))
-	moduleCapsuleHashes := make([]string, len(snapshot.Modules))
-	for i, mod := range snapshot.Modules {
-		moduleDocHashes[i] = cache.HashStrings(mod.Path, moduleBodies[mod.Path])
-		moduleCapsuleHashes[i] = cache.HashStrings(mod.Path, moduleCapsules[mod.Path])
-	}
-
-	archKey := cache.ArchKey(runtimeKey, synthThink.String(), archPromptHash, snapshot.RepoMapHash, moduleDocHashes)
-	archBody, archHit, err := runGlobalDoc(ctx, client, store, opts.Force, archKey, "architecture", "architecture.md", sysPrompt, globalCtx, archPrompt, synthThink, out)
-	if err != nil {
-		return nil, err
-	}
-	if archHit {
-		res.GlobalCache.Hits++
-	} else {
-		res.GlobalCache.Misses++
-	}
-
-	qsKey := cache.QuickstartKey(runtimeKey, synthThink.String(), quickstartPromptHash, snapshot.RepoMapHash, snapshot.ManifestsHash, moduleCapsuleHashes)
-	qsBody, qsHit, err := runGlobalDoc(ctx, client, store, opts.Force, qsKey, "quickstart", "quickstart.md", sysPrompt, globalCtx, quickstartPrompt, synthThink, out)
-	if err != nil {
-		return nil, err
-	}
-	if qsHit {
-		res.GlobalCache.Hits++
-	} else {
-		res.GlobalCache.Misses++
-	}
-
-	// Stage 4: Finalize, write docs atomically, prune stale files, sync AGENTS.md.
-	fmt.Fprintf(out, "Stage 4: finalizing and writing documentation to %s/\n", opts.Config.DocsDir)
-	validDocs := make(map[string]struct{}, len(snapshot.Modules)+3)
-	validDocs["index.md"] = struct{}{}
-	validDocs["architecture.md"] = struct{}{}
-	validDocs["quickstart.md"] = struct{}{}
-	for _, mod := range snapshot.Modules {
-		validDocs[mod.DocPath] = struct{}{}
-	}
-
-	docsToWrite := make(map[string]string, len(validDocs))
-	for _, mod := range snapshot.Modules {
-		docsToWrite[mod.DocPath] = FinalizeMarkdown(moduleRendered[mod.Path], mod.DocPath, opts.Config.DocsDir, validDocs, snapshot)
-	}
-	docsToWrite["architecture.md"] = FinalizeMarkdown(RenderArchitectureDoc(snapshot, archBody), "architecture.md", opts.Config.DocsDir, validDocs, snapshot)
-	docsToWrite["quickstart.md"] = FinalizeMarkdown(RenderQuickstartDoc(snapshot, qsBody), "quickstart.md", opts.Config.DocsDir, validDocs, snapshot)
-	docsToWrite["index.md"] = RenderIndexDoc(snapshot, modulePurposes)
-
-	written := make([]string, 0, len(docsToWrite))
-	for docRel := range docsToWrite {
-		written = append(written, docRel)
-	}
-	sort.Strings(written)
-
-	for _, docRel := range written {
-		targetRel := filepath.Join(opts.Config.DocsDir, filepath.FromSlash(docRel))
-		if err := tools.WriteFileSafely(opts.RepoRoot, targetRel, []byte(docsToWrite[docRel])); err != nil {
-			return nil, fmt.Errorf("write %s: %w", docRel, err)
-		}
-	}
-
-	pruned, err := PruneDocs(opts.RepoRoot, opts.Config.DocsDir, validDocs)
-	if err != nil {
-		return nil, fmt.Errorf("prune orphaned docs: %w", err)
-	}
-
-	if err := SyncAgentsMD(opts.RepoRoot, opts.Config.DocsDir); err != nil {
-		return nil, fmt.Errorf("sync AGENTS.md: %w", err)
-	}
-
-	res.WrittenDocs = written
-	res.PrunedDocs = pruned
-	res.OllamaStats = client.Stats()
-	return res, nil
+	return needsBriefs, oversizedCount
 }
 
-func generateFileBrief(
-	ctx context.Context,
-	client ChatClient,
-	sysPrompt, filePrefix string,
-	extractThink *ollama.ThinkValue,
-	file analyze.FileInfo,
-	fileBudget int,
-) (string, error) {
-	chunks := SplitFileStructurally(file, fileBudget)
+func (s *runState) lookupCache(key string) (string, bool, error) {
+	if s.opts.Force {
+		return "", false, nil
+	}
+	entry, hit, err := s.store.Get(key)
+	if err != nil || !hit {
+		return "", false, err
+	}
+	return entry.Content, true, nil
+}
+
+// runStage1 extracts consecutive file briefs ONLY for oversized modules (single extractThink setting).
+func (s *runState) runStage1(ctx context.Context) error {
+	if s.oversizedCount == 0 {
+		return nil
+	}
+	fmt.Fprintf(s.out, "Stage 1: extracting file briefs for %d oversized module(s)\n", s.oversizedCount)
+	for _, mod := range s.snapshot.Modules {
+		if !s.needsBriefs[mod.Path] {
+			continue
+		}
+		for _, file := range mod.Files {
+			if err := s.extractFileBrief(ctx, file); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func (s *runState) extractFileBrief(ctx context.Context, file analyze.FileInfo) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	key := cache.FileBriefKey(s.runtimeKey, s.extractThink.String(), s.filePromptHash, file.BaseName, file.ContentHash, file.OutlineHash)
+	content, hit, err := s.lookupCache(key)
+	if err != nil {
+		return err
+	}
+	if hit {
+		s.res.FileCache.Hits++
+		s.fileBriefs[file.RelPath] = content
+		return nil
+	}
+
+	s.res.FileCache.Misses++
+	fmt.Fprintf(s.out, "  [file] %s\n", file.RelPath)
+	brief, err := s.generateFileBrief(ctx, file)
+	if err != nil {
+		return fmt.Errorf("file brief for %s: %w", file.RelPath, err)
+	}
+	if err := s.store.Put(cache.Entry{
+		Key:     key,
+		Kind:    "file",
+		Target:  file.RelPath,
+		Content: brief,
+	}); err != nil {
+		return err
+	}
+	s.fileBriefs[file.RelPath] = brief
+	return nil
+}
+
+func (s *runState) generateFileBrief(ctx context.Context, file analyze.FileInfo) (string, error) {
+	chunks := SplitFileStructurally(file, s.fileBudget)
 	if len(chunks) == 1 {
-		res, err := client.Chat(ctx, ollama.ChatRequest{
-			System: sysPrompt,
-			User:   BuildFileBriefUserMessage(filePrefix, file, chunks[0], 1, 1),
-			Think:  extractThink,
+		res, err := s.client.Chat(ctx, ollama.ChatRequest{
+			System: s.sysPrompt,
+			User:   BuildFileBriefUserMessage(s.filePrefix, file, chunks[0], 1, 1),
+			Think:  s.extractThink,
 		})
 		if err != nil {
 			return "", err
@@ -385,10 +367,10 @@ func generateFileBrief(
 
 	chunkBriefs := make([]string, len(chunks))
 	for i, chunk := range chunks {
-		res, err := client.Chat(ctx, ollama.ChatRequest{
-			System: sysPrompt,
-			User:   BuildFileBriefUserMessage(filePrefix, file, chunk, i+1, len(chunks)),
-			Think:  extractThink,
+		res, err := s.client.Chat(ctx, ollama.ChatRequest{
+			System: s.sysPrompt,
+			User:   BuildFileBriefUserMessage(s.filePrefix, file, chunk, i+1, len(chunks)),
+			Think:  s.extractThink,
 		})
 		if err != nil {
 			return "", err
@@ -396,10 +378,10 @@ func generateFileBrief(
 		chunkBriefs[i] = strings.TrimSpace(res.Content)
 	}
 
-	consolidated, err := client.Chat(ctx, ollama.ChatRequest{
-		System: sysPrompt,
-		User:   BuildFileConsolidationUserMessage(filePrefix, file, chunkBriefs),
-		Think:  extractThink,
+	consolidated, err := s.client.Chat(ctx, ollama.ChatRequest{
+		System: s.sysPrompt,
+		User:   BuildFileConsolidationUserMessage(s.filePrefix, file, chunkBriefs),
+		Think:  s.extractThink,
 	})
 	if err != nil {
 		return "", err
@@ -407,46 +389,205 @@ func generateFileBrief(
 	return strings.TrimSpace(consolidated.Content), nil
 }
 
-func runGlobalDoc(
-	ctx context.Context,
-	client ChatClient,
-	store *cache.Store,
-	force bool,
-	key, kind, target string,
-	sysPrompt, globalCtx, taskPrompt string,
-	synthThink *ollama.ThinkValue,
-	out io.Writer,
-) (string, bool, error) {
-	if err := ctx.Err(); err != nil {
-		return "", false, err
-	}
-	if !force {
-		entry, hit, err := store.Get(key)
-		if err != nil {
-			return "", false, err
+// runStage2 synthesizes module docs consecutively in topological order (single synthThink setting).
+func (s *runState) runStage2(ctx context.Context) error {
+	fmt.Fprintf(s.out, "Stage 2: synthesizing %d module(s)\n", len(s.snapshot.Modules))
+	for _, mod := range s.snapshot.Modules {
+		if err := s.synthesizeModule(ctx, mod); err != nil {
+			return err
 		}
-		if hit {
-			return entry.Content, true, nil
+	}
+	return nil
+}
+
+func (s *runState) synthesizeModule(ctx context.Context, mod *analyze.Module) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	useRaw := !s.needsBriefs[mod.Path]
+	inputHashes := s.moduleInputHashes(mod, useRaw)
+	key := cache.ModuleKey(s.runtimeKey, s.synthThink.String(), s.modPromptHash, mod.Path, mod.StaticFactsHash, mod.DependsOn, inputHashes)
+
+	body, hit, err := s.lookupCache(key)
+	if err != nil {
+		return err
+	}
+	if hit {
+		s.res.ModuleCache.Hits++
+	} else {
+		body, err = s.generateModuleBody(ctx, mod, key, useRaw)
+		if err != nil {
+			return err
 		}
 	}
 
-	fmt.Fprintf(out, "  [global] %s\n", target)
-	chatRes, err := client.Chat(ctx, ollama.ChatRequest{
-		System: sysPrompt,
-		User:   BuildGlobalUserMessage(globalCtx, taskPrompt),
-		Think:  synthThink,
+	s.moduleBodies[mod.Path] = body
+	s.modulePurposes[mod.Path] = ExtractModulePurpose(body)
+	s.depCapsules[mod.Path] = extractDepCapsule(mod, body)
+	s.moduleCapsules[mod.Path] = ExtractModuleCapsule(mod, body)
+	s.moduleRendered[mod.Path] = RenderModuleDoc(mod, body)
+	return nil
+}
+
+func (s *runState) moduleInputHashes(mod *analyze.Module, useRaw bool) []string {
+	inputHashes := make([]string, len(mod.Files))
+	for i, f := range mod.Files {
+		if useRaw {
+			inputHashes[i] = "src:" + f.BaseName + ":" + f.ContentHash
+		} else {
+			inputHashes[i] = "brief:" + f.BaseName + ":" + cache.HashStrings(s.fileBriefs[f.RelPath])
+		}
+	}
+	return inputHashes
+}
+
+func (s *runState) generateModuleBody(ctx context.Context, mod *analyze.Module, key string, useRaw bool) (string, error) {
+	s.res.ModuleCache.Misses++
+	fmt.Fprintf(s.out, "  [module] %s\n", mod.Path)
+	depSummaries := make([]string, 0, len(mod.DependsOn))
+	for _, dep := range mod.DependsOn {
+		if capText := s.depCapsules[dep]; capText != "" {
+			depSummaries = append(depSummaries, fmt.Sprintf("#### Dependency: %s\n%s", dep, capText))
+		}
+	}
+
+	userMsg := BuildModuleUserMessage(s.modPrefix, mod, depSummaries, s.fileBriefs, useRaw)
+	chatRes, err := s.client.Chat(ctx, ollama.ChatRequest{
+		System: s.sysPrompt,
+		User:   userMsg,
+		Think:  s.synthThink,
 	})
 	if err != nil {
-		return "", false, fmt.Errorf("generate %s: %w", target, err)
+		return "", fmt.Errorf("synthesize module %s: %w", mod.Path, err)
 	}
-	content := strings.TrimSpace(chatRes.Content)
-	if err := store.Put(cache.Entry{
+	body := strings.TrimSpace(chatRes.Content)
+	if err := s.store.Put(cache.Entry{
 		Key:     key,
-		Kind:    kind,
-		Target:  target,
+		Kind:    "module",
+		Target:  mod.Path,
+		Content: body,
+	}); err != nil {
+		return "", err
+	}
+	return body, nil
+}
+
+// runStage3 generates global docs sharing a byte-identical GlobalProjectContext prefix.
+func (s *runState) runStage3(ctx context.Context) error {
+	fmt.Fprintf(s.out, "Stage 3: generating %s and %s\n", architectureDocName, quickstartDocName)
+	globalCtx := BuildGlobalProjectContext(s.snapshot, s.moduleCapsules)
+
+	moduleDocHashes := make([]string, len(s.snapshot.Modules))
+	moduleCapsuleHashes := make([]string, len(s.snapshot.Modules))
+	for i, mod := range s.snapshot.Modules {
+		moduleDocHashes[i] = cache.HashStrings(mod.Path, s.moduleBodies[mod.Path])
+		moduleCapsuleHashes[i] = cache.HashStrings(mod.Path, s.moduleCapsules[mod.Path])
+	}
+
+	archKey := cache.ArchKey(s.runtimeKey, s.synthThink.String(), s.archPromptHash, s.snapshot.RepoMapHash, moduleDocHashes)
+	archBody, err := s.runGlobalDoc(ctx, globalDocSpec{
+		key:        archKey,
+		kind:       "architecture",
+		target:     architectureDocName,
+		globalCtx:  globalCtx,
+		taskPrompt: s.archPrompt,
+	})
+	if err != nil {
+		return err
+	}
+	s.archBody = archBody
+
+	qsKey := cache.QuickstartKey(s.runtimeKey, s.synthThink.String(), s.quickstartPromptHash, s.snapshot.RepoMapHash, s.snapshot.ManifestsHash, moduleCapsuleHashes)
+	qsBody, err := s.runGlobalDoc(ctx, globalDocSpec{
+		key:        qsKey,
+		kind:       "quickstart",
+		target:     quickstartDocName,
+		globalCtx:  globalCtx,
+		taskPrompt: s.quickstartPrompt,
+	})
+	if err != nil {
+		return err
+	}
+	s.qsBody = qsBody
+	return nil
+}
+
+func (s *runState) runGlobalDoc(ctx context.Context, spec globalDocSpec) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	content, hit, err := s.lookupCache(spec.key)
+	if err != nil {
+		return "", err
+	}
+	if hit {
+		s.res.GlobalCache.Hits++
+		return content, nil
+	}
+
+	fmt.Fprintf(s.out, "  [global] %s\n", spec.target)
+	chatRes, err := s.client.Chat(ctx, ollama.ChatRequest{
+		System: s.sysPrompt,
+		User:   BuildGlobalUserMessage(spec.globalCtx, spec.taskPrompt),
+		Think:  s.synthThink,
+	})
+	if err != nil {
+		return "", fmt.Errorf("generate %s: %w", spec.target, err)
+	}
+	content = strings.TrimSpace(chatRes.Content)
+	if err := s.store.Put(cache.Entry{
+		Key:     spec.key,
+		Kind:    spec.kind,
+		Target:  spec.target,
 		Content: content,
 	}); err != nil {
-		return "", false, err
+		return "", err
 	}
-	return content, false, nil
+	s.res.GlobalCache.Misses++
+	return content, nil
+}
+
+// runStage4 finalizes, writes docs atomically, prunes stale files, and syncs AGENTS.md.
+func (s *runState) runStage4() error {
+	fmt.Fprintf(s.out, "Stage 4: finalizing and writing documentation to %s/\n", s.opts.Config.DocsDir)
+	validDocs := make(map[string]struct{}, len(s.snapshot.Modules)+3)
+	validDocs[indexDocName] = struct{}{}
+	validDocs[architectureDocName] = struct{}{}
+	validDocs[quickstartDocName] = struct{}{}
+	for _, mod := range s.snapshot.Modules {
+		validDocs[mod.DocPath] = struct{}{}
+	}
+
+	docsToWrite := make(map[string]string, len(validDocs))
+	for _, mod := range s.snapshot.Modules {
+		docsToWrite[mod.DocPath] = FinalizeMarkdown(s.moduleRendered[mod.Path], mod.DocPath, s.opts.Config.DocsDir, validDocs, s.snapshot)
+	}
+	docsToWrite[architectureDocName] = FinalizeMarkdown(RenderArchitectureDoc(s.snapshot, s.archBody), architectureDocName, s.opts.Config.DocsDir, validDocs, s.snapshot)
+	docsToWrite[quickstartDocName] = FinalizeMarkdown(RenderQuickstartDoc(s.snapshot, s.qsBody), quickstartDocName, s.opts.Config.DocsDir, validDocs, s.snapshot)
+	docsToWrite[indexDocName] = RenderIndexDoc(s.snapshot, s.modulePurposes)
+
+	written := make([]string, 0, len(docsToWrite))
+	for docRel := range docsToWrite {
+		written = append(written, docRel)
+	}
+	sort.Strings(written)
+
+	for _, docRel := range written {
+		targetRel := filepath.Join(s.opts.Config.DocsDir, filepath.FromSlash(docRel))
+		if err := tools.WriteFileSafely(s.opts.RepoRoot, targetRel, []byte(docsToWrite[docRel])); err != nil {
+			return fmt.Errorf("write %s: %w", docRel, err)
+		}
+	}
+
+	pruned, err := PruneDocs(s.opts.RepoRoot, s.opts.Config.DocsDir, validDocs)
+	if err != nil {
+		return fmt.Errorf("prune orphaned docs: %w", err)
+	}
+	if err := SyncAgentsMD(s.opts.RepoRoot, s.opts.Config.DocsDir); err != nil {
+		return fmt.Errorf("sync AGENTS.md: %w", err)
+	}
+
+	s.res.WrittenDocs = written
+	s.res.PrunedDocs = pruned
+	return nil
 }

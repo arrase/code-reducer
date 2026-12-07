@@ -14,7 +14,10 @@ import (
 	"github.com/arrase/code-reducer/internal/tools"
 )
 
-const maxManifestBytes = 8192
+const (
+	maxManifestBytes = 8192
+	goModFileName    = "go.mod"
+)
 
 var defaultIgnoreDirs = map[string]bool{
 	".git":          true,
@@ -35,7 +38,7 @@ var defaultIgnoreDirs = map[string]bool{
 }
 
 var rootManifestNames = []string{
-	"go.mod",
+	goModFileName,
 	"Makefile",
 	"Dockerfile",
 	"package.json",
@@ -46,7 +49,7 @@ var rootManifestNames = []string{
 }
 
 var skippedCodeFileNames = map[string]bool{
-	"go.mod":                   true,
+	goModFileName:              true,
 	"go.sum":                   true,
 	"package.json":             true,
 	"package-lock.json":        true,
@@ -165,82 +168,25 @@ func Analyze(repoRoot, docsDir string, extraIgnore []string) (*RepoSnapshot, err
 	}
 
 	docsSlash := normalizeDocsDir(docsDir)
-	ignoreLines := make([]string, 0, len(extraIgnore)+1)
-	if docsSlash != "" {
-		ignoreLines = append(ignoreLines, docsSlash, docsSlash+"/")
-	}
-	ignoreLines = append(ignoreLines, extraIgnore...)
-
-	matcher, err := tools.LoadGitignoreMatcher(repoRoot, ignoreLines...)
+	matcher, err := tools.LoadGitignoreMatcher(repoRoot, buildIgnoreLines(docsSlash, extraIgnore)...)
 	if err != nil {
 		return nil, fmt.Errorf("load gitignore: %w", err)
 	}
 
-	filesByDir := make(map[string][]FileInfo)
-	pkgNameByDir := make(map[string]string)
-	testCounts := make(map[string]int)
-
-	err = filepath.WalkDir(absRoot, func(fullPath string, d os.DirEntry, walkErr error) error {
-		if walkErr != nil {
-			return fmt.Errorf("walk %s: %w", fullPath, walkErr)
-		}
-		if fullPath == absRoot {
-			return nil
-		}
-
-		rel, err := filepath.Rel(absRoot, fullPath)
-		if err != nil {
-			return fmt.Errorf("relative path for %s: %w", fullPath, err)
-		}
-		slashRel := filepath.ToSlash(rel)
-		name := d.Name()
-
-		if d.IsDir() {
-			if shouldSkipDir(name, slashRel, docsSlash, matcher.MatchesPath) {
-				return filepath.SkipDir
-			}
-			return nil
-		}
-
-		if !d.Type().IsRegular() || strings.HasPrefix(name, ".") || matcher.MatchesPath(slashRel) {
-			return nil
-		}
-		if isSkippedCodeFile(name) {
-			return nil
-		}
-
-		dir := path.Dir(slashRel)
-		if isTestFile(name) {
-			testCounts[dir]++
-			return nil
-		}
-
-		raw, err := os.ReadFile(fullPath)
-		if err != nil {
-			return fmt.Errorf("read %s: %w", slashRel, err)
-		}
-		if isBinaryContent(raw) {
-			return nil
-		}
-
-		content := normalizeLineEndings(string(raw))
-		if strings.TrimSpace(content) == "" {
-			return nil
-		}
-
-		fi, pkgName := extractFile(slashRel, name, content)
-		filesByDir[dir] = append(filesByDir[dir], fi)
-		if pkgName != "" && pkgNameByDir[dir] == "" {
-			pkgNameByDir[dir] = pkgName
-		}
-		return nil
-	})
-	if err != nil {
+	walker := &repoWalker{
+		absRoot:       absRoot,
+		docsSlash:     docsSlash,
+		matchesIgnore: matcher.MatchesPath,
+		filesByDir:    make(map[string][]FileInfo),
+		pkgNameByDir:  make(map[string]string),
+		testCounts:    make(map[string]int),
+	}
+	if err := filepath.WalkDir(absRoot, walker.visit); err != nil {
 		return nil, err
 	}
 
 	repoName := filepath.Base(absRoot)
-	modules, moduleByPath := buildModules(repoName, filesByDir, pkgNameByDir, testCounts)
+	modules, moduleByPath := buildModules(repoName, walker.filesByDir, walker.pkgNameByDir, walker.testCounts)
 
 	snap := &RepoSnapshot{
 		RepoName:      repoName,
@@ -252,6 +198,79 @@ func Analyze(repoRoot, docsDir string, extraIgnore []string) (*RepoSnapshot, err
 	}
 	buildGraph(snap)
 	return snap, nil
+}
+
+func buildIgnoreLines(docsSlash string, extraIgnore []string) []string {
+	ignoreLines := make([]string, 0, len(extraIgnore)+2)
+	if docsSlash != "" {
+		ignoreLines = append(ignoreLines, docsSlash, docsSlash+"/")
+	}
+	return append(ignoreLines, extraIgnore...)
+}
+
+type repoWalker struct {
+	absRoot       string
+	docsSlash     string
+	matchesIgnore func(string) bool
+	filesByDir    map[string][]FileInfo
+	pkgNameByDir  map[string]string
+	testCounts    map[string]int
+}
+
+func (w *repoWalker) visit(fullPath string, d os.DirEntry, walkErr error) error {
+	if walkErr != nil {
+		return fmt.Errorf("walk %s: %w", fullPath, walkErr)
+	}
+	if fullPath == w.absRoot {
+		return nil
+	}
+
+	rel, err := filepath.Rel(w.absRoot, fullPath)
+	if err != nil {
+		return fmt.Errorf("relative path for %s: %w", fullPath, err)
+	}
+	slashRel := filepath.ToSlash(rel)
+	name := d.Name()
+
+	if d.IsDir() {
+		if shouldSkipDir(name, slashRel, w.docsSlash, w.matchesIgnore) {
+			return filepath.SkipDir
+		}
+		return nil
+	}
+
+	if !d.Type().IsRegular() || strings.HasPrefix(name, ".") || w.matchesIgnore(slashRel) || isSkippedCodeFile(name) {
+		return nil
+	}
+	return w.recordFile(fullPath, slashRel, name)
+}
+
+func (w *repoWalker) recordFile(fullPath, slashRel, name string) error {
+	dir := path.Dir(slashRel)
+	if isTestFile(name) {
+		w.testCounts[dir]++
+		return nil
+	}
+
+	raw, err := os.ReadFile(fullPath)
+	if err != nil {
+		return fmt.Errorf("read %s: %w", slashRel, err)
+	}
+	if isBinaryContent(raw) {
+		return nil
+	}
+
+	content := normalizeLineEndings(string(raw))
+	if strings.TrimSpace(content) == "" {
+		return nil
+	}
+
+	fi, pkgName := extractFile(slashRel, name, content)
+	w.filesByDir[dir] = append(w.filesByDir[dir], fi)
+	if pkgName != "" && w.pkgNameByDir[dir] == "" {
+		w.pkgNameByDir[dir] = pkgName
+	}
+	return nil
 }
 
 func normalizeDocsDir(docsDir string) string {
@@ -363,47 +382,51 @@ func buildModules(repoName string, filesByDir map[string][]FileInfo, pkgNameByDi
 	moduleByPath := make(map[string]*Module, len(dirs))
 
 	for _, dir := range dirs {
-		files := filesByDir[dir]
-		sort.Slice(files, func(i, j int) bool {
-			return files[i].RelPath < files[j].RelPath
-		})
-
-		totalBytes := 0
-		var publicSymbols []Symbol
-		for _, f := range files {
-			totalBytes += len(f.Content)
-			publicSymbols = append(publicSymbols, f.Symbols...)
-		}
-		sort.Slice(publicSymbols, func(i, j int) bool {
-			if publicSymbols[i].File != publicSymbols[j].File {
-				return publicSymbols[i].File < publicSymbols[j].File
-			}
-			return publicSymbols[i].Line < publicSymbols[j].Line
-		})
-
-		pkgName := pkgNameByDir[dir]
-		if pkgName == "" {
-			if dir == "." {
-				pkgName = repoName
-			} else {
-				pkgName = path.Base(dir)
-			}
-		}
-
-		mod := &Module{
-			Path:          dir,
-			DocPath:       moduleDocPath(dir),
-			PackageName:   pkgName,
-			Files:         files,
-			TestFileCount: testCounts[dir],
-			PublicSymbols: publicSymbols,
-			TotalBytes:    totalBytes,
-		}
+		mod := buildModule(repoName, dir, pkgNameByDir[dir], filesByDir[dir], testCounts[dir])
 		modules = append(modules, mod)
 		moduleByPath[dir] = mod
 	}
 
 	return modules, moduleByPath
+}
+
+func buildModule(repoName, dir, pkgName string, files []FileInfo, testCount int) *Module {
+	sort.Slice(files, func(i, j int) bool {
+		return files[i].RelPath < files[j].RelPath
+	})
+
+	totalBytes := 0
+	var publicSymbols []Symbol
+	for _, f := range files {
+		totalBytes += len(f.Content)
+		publicSymbols = append(publicSymbols, f.Symbols...)
+	}
+	sort.Slice(publicSymbols, func(i, j int) bool {
+		if publicSymbols[i].File != publicSymbols[j].File {
+			return publicSymbols[i].File < publicSymbols[j].File
+		}
+		return publicSymbols[i].Line < publicSymbols[j].Line
+	})
+
+	return &Module{
+		Path:          dir,
+		DocPath:       moduleDocPath(dir),
+		PackageName:   resolvePackageName(repoName, dir, pkgName),
+		Files:         files,
+		TestFileCount: testCount,
+		PublicSymbols: publicSymbols,
+		TotalBytes:    totalBytes,
+	}
+}
+
+func resolvePackageName(repoName, dir, pkgName string) string {
+	if pkgName != "" {
+		return pkgName
+	}
+	if dir == "." {
+		return repoName
+	}
+	return path.Base(dir)
 }
 
 func moduleDocPath(dir string) string {
@@ -425,40 +448,57 @@ func discoverManifests(repoRoot string) ([]Manifest, string, error) {
 		if !ok {
 			continue
 		}
-		if name == "go.mod" {
+		if name == goModFileName {
 			moduleRoot = parseGoModModulePath(m.Content)
 		}
 		manifests = append(manifests, m)
 	}
 
-	wfDir, err := security.SafeResolve(repoRoot, filepath.Join(".github", "workflows"))
-	if err == nil {
-		entries, readErr := os.ReadDir(wfDir)
-		if readErr == nil {
-			for _, entry := range entries {
-				if entry.IsDir() {
-					continue
-				}
-				ext := strings.ToLower(filepath.Ext(entry.Name()))
-				if ext != ".yml" && ext != ".yaml" {
-					continue
-				}
-				rel := path.Join(".github/workflows", entry.Name())
-				m, ok, err := readManifest(repoRoot, rel)
-				if err != nil {
-					return nil, "", err
-				}
-				if ok {
-					manifests = append(manifests, m)
-				}
-			}
-		}
+	wfManifests, err := discoverWorkflowManifests(repoRoot)
+	if err != nil {
+		return nil, "", err
 	}
+	manifests = append(manifests, wfManifests...)
 
 	sort.Slice(manifests, func(i, j int) bool {
 		return manifests[i].RelPath < manifests[j].RelPath
 	})
 	return manifests, moduleRoot, nil
+}
+
+func discoverWorkflowManifests(repoRoot string) ([]Manifest, error) {
+	wfDir, err := security.SafeResolve(repoRoot, filepath.Join(".github", "workflows"))
+	if err != nil {
+		return nil, nil
+	}
+	entries, err := os.ReadDir(wfDir)
+	if err != nil {
+		return nil, nil
+	}
+
+	var manifests []Manifest
+	for _, entry := range entries {
+		if !isWorkflowYAML(entry) {
+			continue
+		}
+		rel := path.Join(".github/workflows", entry.Name())
+		m, ok, err := readManifest(repoRoot, rel)
+		if err != nil {
+			return nil, err
+		}
+		if ok {
+			manifests = append(manifests, m)
+		}
+	}
+	return manifests, nil
+}
+
+func isWorkflowYAML(entry os.DirEntry) bool {
+	if entry.IsDir() {
+		return false
+	}
+	ext := strings.ToLower(filepath.Ext(entry.Name()))
+	return ext == ".yml" || ext == ".yaml"
 }
 
 func readManifest(repoRoot, relPath string) (Manifest, bool, error) {

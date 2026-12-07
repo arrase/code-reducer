@@ -19,9 +19,8 @@ func writeTestFile(t *testing.T, root, rel, content string) {
 	}
 }
 
-func TestAnalyzeGoRepository(t *testing.T) {
-	root := t.TempDir()
-
+func seedGoTestRepo(t *testing.T, root string) {
+	t.Helper()
 	writeTestFile(t, root, ".gitignore", "ignored_dir/\n*.log\n")
 	writeTestFile(t, root, "go.mod", "module example.com/demo\n\ngo 1.26.0\n")
 	writeTestFile(t, root, "Makefile", "test:\n\tgo test ./...\n")
@@ -104,12 +103,10 @@ func Run() string {
 	return "ok"
 }
 `)
+}
 
-	snap, err := Analyze(root, "wiki", []string{"extra_ignored"})
-	if err != nil {
-		t.Fatalf("Analyze() failed: %v", err)
-	}
-
+func assertGoRepoManifestsAndOrder(t *testing.T, snap *RepoSnapshot) {
+	t.Helper()
 	if snap.ModuleRoot != "example.com/demo" {
 		t.Errorf("ModuleRoot = %q, want example.com/demo", snap.ModuleRoot)
 	}
@@ -152,8 +149,10 @@ func Run() string {
 	if snap.ModuleByPath["internal/sec"].DocPath != "modules/internal/sec.md" {
 		t.Errorf("sec DocPath = %q, want modules/internal/sec.md", snap.ModuleByPath["internal/sec"].DocPath)
 	}
+}
 
-	// Verify dependency graph & external deps
+func assertGoRepoDependencies(t *testing.T, snap *RepoSnapshot) {
+	t.Helper()
 	secMod := snap.ModuleByPath["internal/sec"]
 	appMod := snap.ModuleByPath["internal/app"]
 	rootMod := snap.ModuleByPath["."]
@@ -179,8 +178,10 @@ func Run() string {
 	if !reflect.DeepEqual(rootMod.DependsOn, []string{"internal/app"}) {
 		t.Errorf("root DependsOn = %v, want [internal/app]", rootMod.DependsOn)
 	}
+}
 
-	// Verify Go AST symbol extraction
+func assertGoRepoSymbols(t *testing.T, secMod *Module) {
+	t.Helper()
 	symByName := make(map[string]Symbol)
 	for _, s := range secMod.PublicSymbols {
 		symByName[s.Name] = s
@@ -211,8 +212,10 @@ func Run() string {
 	if symByName["(*Guard).Verify"].Line != 31 {
 		t.Errorf("(*Guard).Verify line = %d, want 31", symByName["(*Guard).Verify"].Line)
 	}
+}
 
-	// Verify RepoMap, StaticFacts, and DependencyMermaid
+func assertGoRepoOutputs(t *testing.T, snap *RepoSnapshot, secMod *Module) {
+	t.Helper()
 	if snap.RepoMapHash == "" || !strings.Contains(snap.RepoMap, "internal/sec [modules/internal/sec.md]") {
 		t.Errorf("Unexpected RepoMap:\n%s", snap.RepoMap)
 	}
@@ -225,6 +228,22 @@ func Run() string {
 	if !strings.Contains(snap.DependencyMermaid, `"internal/sec"`) || !strings.Contains(snap.DependencyMermaid, "-->") {
 		t.Errorf("DependencyMermaid missing expected nodes/edges:\n%s", snap.DependencyMermaid)
 	}
+}
+
+func TestAnalyzeGoRepository(t *testing.T) {
+	root := t.TempDir()
+	seedGoTestRepo(t, root)
+
+	snap, err := Analyze(root, "wiki", []string{"extra_ignored"})
+	if err != nil {
+		t.Fatalf("Analyze() failed: %v", err)
+	}
+
+	assertGoRepoManifestsAndOrder(t, snap)
+	assertGoRepoDependencies(t, snap)
+	secMod := snap.ModuleByPath["internal/sec"]
+	assertGoRepoSymbols(t, secMod)
+	assertGoRepoOutputs(t, snap, secMod)
 }
 
 func TestAnalyzePolyglotExtractors(t *testing.T) {
@@ -307,27 +326,34 @@ module "network" {
 		t.Fatalf("Analyze() failed: %v", err)
 	}
 
-	// Python assertions
-	pyAPI := snap.ModuleByPath["pyapp/api"]
-	if pyAPI == nil {
-		t.Fatal("Missing pyapp/api module")
+	assertPolyglotPythonAndTS(t, snap)
+	assertPolyglotRustAndTerraform(t, snap)
+}
+
+func requireModule(t *testing.T, snap *RepoSnapshot, modPath string) *Module {
+	t.Helper()
+	mod := snap.ModuleByPath[modPath]
+	if mod == nil {
+		t.Fatalf("Missing %s module", modPath)
 	}
+	return mod
+}
+
+func assertPolyglotPythonAndTS(t *testing.T, snap *RepoSnapshot) {
+	t.Helper()
+	pyAPI := requireModule(t, snap, "pyapp/api")
 	if pyAPI.TestFileCount != 1 {
 		t.Errorf("pyapp/api TestFileCount = %d, want 1", pyAPI.TestFileCount)
 	}
 	if !reflect.DeepEqual(pyAPI.DependsOn, []string{"pyapp/core"}) {
 		t.Errorf("pyapp/api DependsOn = %v, want [pyapp/core]", pyAPI.DependsOn)
 	}
-	pyCore := snap.ModuleByPath["pyapp/core"]
+	pyCore := requireModule(t, snap, "pyapp/core")
 	if len(pyCore.PublicSymbols) != 2 {
 		t.Errorf("pyapp/core PublicSymbols = %+v, want Engine and run_task", pyCore.PublicSymbols)
 	}
 
-	// TypeScript assertions
-	webApp := snap.ModuleByPath["web/app"]
-	if webApp == nil {
-		t.Fatal("Missing web/app module")
-	}
+	webApp := requireModule(t, snap, "web/app")
 	if webApp.TestFileCount != 1 {
 		t.Errorf("web/app TestFileCount = %d, want 1", webApp.TestFileCount)
 	}
@@ -337,27 +363,25 @@ module "network" {
 	if !reflect.DeepEqual(webApp.ExternalDeps, []string{"express"}) {
 		t.Errorf("web/app ExternalDeps = %v, want [express]", webApp.ExternalDeps)
 	}
-	webUtils := snap.ModuleByPath["web/utils"]
+	webUtils := requireModule(t, snap, "web/utils")
 	if len(webUtils.PublicSymbols) != 3 {
 		t.Errorf("web/utils PublicSymbols = %+v, want 3 exported symbols", webUtils.PublicSymbols)
 	}
+}
 
-	// Rust assertions
-	rustMod := snap.ModuleByPath["rustlib"]
-	if rustMod == nil || len(rustMod.PublicSymbols) != 4 {
+func assertPolyglotRustAndTerraform(t *testing.T, snap *RepoSnapshot) {
+	t.Helper()
+	rustMod := requireModule(t, snap, "rustlib")
+	if len(rustMod.PublicSymbols) != 4 {
 		t.Errorf("rustlib PublicSymbols = %+v, want 4 symbols", rustMod)
 	}
 
-	// Terraform assertions
-	infraMod := snap.ModuleByPath["infra"]
-	if infraMod == nil {
-		t.Fatal("Missing infra module")
-	}
+	infraMod := requireModule(t, snap, "infra")
 	if !reflect.DeepEqual(infraMod.DependsOn, []string{"infra/modules/vpc"}) {
 		t.Errorf("infra DependsOn = %v, want [infra/modules/vpc]", infraMod.DependsOn)
 	}
-	vpcMod := snap.ModuleByPath["infra/modules/vpc"]
-	if vpcMod == nil || len(vpcMod.PublicSymbols) != 3 {
+	vpcMod := requireModule(t, snap, "infra/modules/vpc")
+	if len(vpcMod.PublicSymbols) != 3 {
 		t.Errorf("infra/modules/vpc PublicSymbols = %+v, want 3 symbols", vpcMod)
 	}
 }

@@ -214,35 +214,44 @@ func parseProvenance(markdown, pageRel string) docProvenance {
 		if level, _, ok := tools.ParseATXHeading(trimmed); ok && level >= 2 {
 			break
 		}
-		if strings.HasPrefix(trimmed, provenancePrefix) {
-			modPart, srcPart, hasSrc := strings.Cut(trimmed, "|")
-			if ticks := extractBacktickValues(modPart); len(ticks) > 0 {
-				prov.modPath = ticks[0]
-			}
-			if hasSrc && strings.Contains(srcPart, sourceFilesMarker) {
-				prov.sources = extractBacktickValues(srcPart)
-			}
-			continue
-		}
-		if strings.HasPrefix(trimmed, depsPrefix) {
-			depsPart, usedByPart, hasUsedBy := strings.Cut(trimmed, "|")
-			prov.dependsOn = extractBacktickValues(depsPart)
-			if hasUsedBy && strings.Contains(usedByPart, usedByMarker) {
-				prov.usedBy = extractBacktickValues(usedByPart)
-			}
-		}
+		applyProvenanceLine(&prov, trimmed)
 	}
 
-	if prov.modPath == "" && strings.HasPrefix(pageRel, "modules/") && strings.HasSuffix(pageRel, ".md") {
-		inferred := strings.TrimSuffix(strings.TrimPrefix(pageRel, "modules/"), ".md")
-		if inferred == "" || inferred == "root" {
-			prov.modPath = "."
-		} else {
-			prov.modPath = inferred
-		}
+	if prov.modPath == "" {
+		prov.modPath = inferModulePath(pageRel)
 	}
-
 	return prov
+}
+
+func applyProvenanceLine(prov *docProvenance, trimmed string) {
+	if strings.HasPrefix(trimmed, provenancePrefix) {
+		modPart, srcPart, hasSrc := strings.Cut(trimmed, "|")
+		if ticks := extractBacktickValues(modPart); len(ticks) > 0 {
+			prov.modPath = ticks[0]
+		}
+		if hasSrc && strings.Contains(srcPart, sourceFilesMarker) {
+			prov.sources = extractBacktickValues(srcPart)
+		}
+		return
+	}
+	if strings.HasPrefix(trimmed, depsPrefix) {
+		depsPart, usedByPart, hasUsedBy := strings.Cut(trimmed, "|")
+		prov.dependsOn = extractBacktickValues(depsPart)
+		if hasUsedBy && strings.Contains(usedByPart, usedByMarker) {
+			prov.usedBy = extractBacktickValues(usedByPart)
+		}
+	}
+}
+
+func inferModulePath(pageRel string) string {
+	if !strings.HasPrefix(pageRel, "modules/") || !strings.HasSuffix(pageRel, ".md") {
+		return ""
+	}
+	inferred := strings.TrimSuffix(strings.TrimPrefix(pageRel, "modules/"), ".md")
+	if inferred == "" || inferred == "root" {
+		return "."
+	}
+	return inferred
 }
 
 func extractBacktickValues(s string) []string {

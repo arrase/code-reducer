@@ -9,6 +9,8 @@ import (
 )
 
 const (
+	promptSectionSeparator = "\n---\n"
+
 	// DefaultFileBriefPrompt is used in Stage 1 only when a module exceeds the Stage 2 input budget.
 	DefaultFileBriefPrompt = `Write a concise technical brief for the target source file below using these exact fields:
 - **Role:** 1-2 sentences explaining why this file exists and what it owns.
@@ -99,7 +101,7 @@ func FileBriefPrefix(prompt, repoMap string) string {
 func BuildFileBriefUserMessage(prefix string, file analyze.FileInfo, chunkContent string, chunkIndex, chunkCount int) string {
 	var b strings.Builder
 	b.WriteString(prefix)
-	b.WriteString("\n---\n")
+	b.WriteString(promptSectionSeparator)
 	if chunkCount > 1 {
 		fmt.Fprintf(&b, "### Target File: %s (chunk %d/%d)\n\n", file.RelPath, chunkIndex, chunkCount)
 	} else {
@@ -121,7 +123,7 @@ func BuildFileBriefUserMessage(prefix string, file analyze.FileInfo, chunkConten
 func BuildFileConsolidationUserMessage(prefix string, file analyze.FileInfo, chunkBriefs []string) string {
 	var b strings.Builder
 	b.WriteString(prefix)
-	b.WriteString("\n---\n")
+	b.WriteString(promptSectionSeparator)
 	fmt.Fprintf(&b, "### Target File: %s\n\n", file.RelPath)
 	if strings.TrimSpace(file.Outline) != "" {
 		b.WriteString("#### Static Outline\n")
@@ -143,7 +145,7 @@ func ModulePrefix(prompt, repoMap string) string {
 
 // BuildModuleUserMessage builds a prefix-first Stage 2 user prompt for a module.
 func BuildModuleUserMessage(prefix string, mod *analyze.Module, depSummaries []string, fileBriefs map[string]string, useRawSource bool) string {
-	return prefix + "\n---\n" + formatModulePayload(mod, depSummaries, fileBriefs, useRawSource)
+	return prefix + promptSectionSeparator + formatModulePayload(mod, depSummaries, fileBriefs, useRawSource)
 }
 
 func formatModulePayload(mod *analyze.Module, depSummaries []string, fileBriefs map[string]string, useRawSource bool) string {
@@ -202,7 +204,7 @@ func BuildGlobalProjectContext(snapshot *analyze.RepoSnapshot, moduleCapsules ma
 
 // BuildGlobalUserMessage appends the stage-specific task prompt after the shared GlobalProjectContext.
 func BuildGlobalUserMessage(globalCtx, taskPrompt string) string {
-	return globalCtx + "\n---\n" + strings.TrimSpace(taskPrompt)
+	return globalCtx + promptSectionSeparator + strings.TrimSpace(taskPrompt)
 }
 
 func codeFence(content string) string {

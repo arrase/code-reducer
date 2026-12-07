@@ -9,7 +9,7 @@ Code-Reducer stores repository settings in `.code-reducer.yaml` at the repositor
 | Field | Type | Default | Description |
 | :--- | :--- | :--- | :--- |
 | `model` | `string` | `""` | Ollama model tag (e.g. `qwen4:35b-a3b`). Required for `generate`. |
-| `ollama_url` | `string` | `http://localhost:11434` | Local or remote Ollama HTTP endpoint (auto-prefixes `http://` when omitted). |
+| `ollama_url` | `string` | `http://localhost:11434` | Local or remote Ollama HTTP endpoint (auto-prefixes `http://` for loopback hosts or `https://` for remote hosts when omitted). |
 | `num_ctx` | `string` | `auto` | Context window: `auto` (Modelfile `num_ctx`, else `min(32768, max_context)`, fallback `8192`), `max`, or positive integer. |
 | `keep_alive` | `string` | `10m` | Passed on every `/api/chat` call so the model stays resident between stages. |
 | `reasoning_effort` | `string` | `low` | Thinking effort for Stage 2 (modules) and Stage 3 (global docs), validated against `/api/show` `thinking.values`. |

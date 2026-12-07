@@ -101,14 +101,40 @@ func normalizeOllamaURL(raw string) string {
 	if s == "" {
 		return DefaultOllamaURL
 	}
-	if !strings.Contains(s, "://") {
-		if strings.HasPrefix(s, ":") {
-			s = "http://localhost" + s
-		} else {
-			s = "http://" + s
-		}
+	if strings.Contains(s, "://") {
+		return s
 	}
-	return s
+	if strings.HasPrefix(s, ":") {
+		return "http://localhost" + s
+	}
+	if loopback, ok := prependLoopbackScheme(s); ok {
+		return loopback
+	}
+	return "https://" + s
+}
+
+func prependLoopbackScheme(s string) (string, bool) {
+	if rest, ok := cutHostPrefix(s, "localhost"); ok {
+		return "http://localhost" + rest, true
+	}
+	if rest, ok := cutHostPrefix(s, "127.0.0.1"); ok {
+		return "http://127.0.0.1" + rest, true
+	}
+	if rest, ok := cutHostPrefix(s, "[::1]"); ok {
+		return "http://[::1]" + rest, true
+	}
+	return "", false
+}
+
+func cutHostPrefix(s, host string) (string, bool) {
+	rest, ok := strings.CutPrefix(s, host)
+	if !ok {
+		return "", false
+	}
+	if rest == "" || rest[0] == ':' || rest[0] == '/' {
+		return rest, true
+	}
+	return "", false
 }
 
 func normalizeNumCtx(raw string) (string, error) {

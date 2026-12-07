@@ -35,64 +35,122 @@ var shapeDelimiters = [][2]string{
 	{"{", "}"},
 }
 
+var flowchartPassThroughKeywords = []string{
+	"style ",
+	"classdef ",
+	"class ",
+	"linkstyle ",
+	"click ",
+	"direction ",
+}
+
 // FinalizeMarkdown sanitizes Mermaid blocks and normalizes/verifies internal links
 // without mutating content inside non-Mermaid fenced code blocks or inline code spans.
 func FinalizeMarkdown(content, docRelPath, docsDir string, validDocs map[string]struct{}, snapshot *analyze.RepoSnapshot) string {
 	sanitized := sanitizeMermaidBlocks(content)
-	verified := normalizeAndVerifyLinks(sanitized, docRelPath, docsDir, validDocs, snapshot)
+	resolver := linkResolver{
+		docRelPath: docRelPath,
+		docsDir:    docsDir,
+		validDocs:  validDocs,
+		snapshot:   snapshot,
+	}
+	verified := resolver.normalizeAndVerify(sanitized)
 	return collapseBlankLines(verified) + "\n"
 }
 
+type mermaidBlockFilter struct {
+	out        []string
+	blockLines []string
+	inFence    bool
+	isMermaid  bool
+	fenceChar  byte
+	fenceCount int
+}
+
 func sanitizeMermaidBlocks(content string) string {
-	lines := strings.Split(strings.ReplaceAll(content, "\r\n", "\n"), "\n")
-	var out, blockLines []string
-	var inFence, isMermaid bool
-	var fenceChar byte
-	var fenceCount int
-
-	for _, line := range lines {
-		if !inFence {
-			if ch, count, info, ok := tools.ParseFenceOpen(line); ok {
-				inFence, fenceChar, fenceCount = true, ch, count
-				isMermaid = strings.EqualFold(strings.TrimSpace(info), "mermaid")
-				blockLines = nil
-				if !isMermaid {
-					out = append(out, line)
-				}
-				continue
-			}
-			out = append(out, line)
-			continue
-		}
-
-		if tools.IsFenceClose(line, fenceChar, fenceCount) {
-			if isMermaid {
-				if cleaned, ok := sanitizeMermaid(blockLines); ok {
-					out = append(out, "```mermaid")
-					out = append(out, cleaned...)
-					out = append(out, "```")
-				}
-			} else {
-				out = append(out, line)
-			}
-			inFence, isMermaid, blockLines = false, false, nil
-			continue
-		}
-
-		if isMermaid {
-			blockLines = append(blockLines, line)
-		} else {
-			out = append(out, line)
-		}
+	var f mermaidBlockFilter
+	for _, line := range splitLinesLF(content) {
+		f.processLine(line)
 	}
-
-	if inFence && !isMermaid {
-		out = append(out, strings.Repeat(string(fenceChar), fenceCount))
+	if f.inFence && !f.isMermaid {
+		f.out = append(f.out, strings.Repeat(string(f.fenceChar), f.fenceCount))
 	}
-	return strings.Join(out, "\n")
+	return strings.Join(f.out, "\n")
+}
+
+func (f *mermaidBlockFilter) processLine(line string) {
+	if !f.inFence {
+		f.processOutsideFence(line)
+		return
+	}
+	if tools.IsFenceClose(line, f.fenceChar, f.fenceCount) {
+		f.closeFence(line)
+		return
+	}
+	if f.isMermaid {
+		f.blockLines = append(f.blockLines, line)
+		return
+	}
+	f.out = append(f.out, line)
+}
+
+func (f *mermaidBlockFilter) processOutsideFence(line string) {
+	ch, count, info, ok := tools.ParseFenceOpen(line)
+	if !ok {
+		f.out = append(f.out, line)
+		return
+	}
+	f.inFence, f.fenceChar, f.fenceCount = true, ch, count
+	f.isMermaid = strings.EqualFold(strings.TrimSpace(info), "mermaid")
+	f.blockLines = nil
+	if !f.isMermaid {
+		f.out = append(f.out, line)
+	}
+}
+
+func (f *mermaidBlockFilter) closeFence(line string) {
+	if f.isMermaid {
+		if cleaned, ok := sanitizeMermaid(f.blockLines); ok {
+			f.out = append(f.out, "```mermaid")
+			f.out = append(f.out, cleaned...)
+			f.out = append(f.out, "```")
+		}
+	} else {
+		f.out = append(f.out, line)
+	}
+	f.inFence, f.isMermaid, f.blockLines = false, false, nil
+}
+
+type mermaidSanitizer struct {
+	diagramType  string
+	contentLines int
+	blockDepth   int
+	braceDepth   int
 }
 
 func sanitizeMermaid(lines []string) ([]string, bool) {
+	trimmed := trimBlankLines(lines)
+	if len(trimmed) < 2 {
+		return nil, false
+	}
+
+	out := make([]string, 0, len(trimmed))
+	var state mermaidSanitizer
+	for _, raw := range trimmed {
+		cleaned, ok := state.processLine(raw)
+		if !ok {
+			return nil, false
+		}
+		out = append(out, cleaned)
+	}
+
+	if state.diagramType == "" || state.contentLines == 0 || state.blockDepth != 0 || state.braceDepth != 0 {
+		return nil, false
+	}
+	return out, true
+}
+
+func trimBlankLines(lines []string) []string {
 	start, end := 0, len(lines)
 	for start < end && strings.TrimSpace(lines[start]) == "" {
 		start++
@@ -100,59 +158,41 @@ func sanitizeMermaid(lines []string) ([]string, bool) {
 	for end > start && strings.TrimSpace(lines[end-1]) == "" {
 		end--
 	}
-	trimmed := lines[start:end]
-	if len(trimmed) < 2 {
-		return nil, false
+	return lines[start:end]
+}
+
+func (m *mermaidSanitizer) processLine(raw string) (string, bool) {
+	s := strings.TrimSpace(raw)
+	if s == "" || strings.HasPrefix(s, "%%") {
+		return raw, true
+	}
+	if m.diagramType == "" {
+		fields := strings.Fields(s)
+		first := strings.ToLower(fields[0])
+		if !validMermaidHeaders[first] {
+			return "", false
+		}
+		m.diagramType = first
+		return raw, true
 	}
 
-	out := make([]string, 0, len(trimmed))
-	diagramType := ""
-	contentLines := 0
-	blockDepth, braceDepth := 0, 0
+	m.contentLines++
+	return m.sanitizeBodyLine(raw, s)
+}
 
-	for _, raw := range trimmed {
-		s := strings.TrimSpace(raw)
-		if s == "" || strings.HasPrefix(s, "%%") {
-			out = append(out, raw)
-			continue
+func (m *mermaidSanitizer) sanitizeBodyLine(raw, trimmed string) (string, bool) {
+	switch m.diagramType {
+	case "flowchart", "graph":
+		return sanitizeFlowchartLine(raw, &m.blockDepth)
+	case "sequencediagram":
+		if !trackSequenceBlockDepth(trimmed, &m.blockDepth) {
+			return "", false
 		}
-		if diagramType == "" {
-			fields := strings.Fields(s)
-			first := strings.ToLower(fields[0])
-			if !validMermaidHeaders[first] {
-				return nil, false
-			}
-			diagramType = first
-			out = append(out, raw)
-			continue
-		}
-
-		contentLines++
-		switch diagramType {
-		case "flowchart", "graph":
-			cleaned, ok := sanitizeFlowchartLine(raw, &blockDepth)
-			if !ok {
-				return nil, false
-			}
-			out = append(out, cleaned)
-		case "sequencediagram":
-			if !trackSequenceBlockDepth(s, &blockDepth) {
-				return nil, false
-			}
-			out = append(out, raw)
-		default:
-			braceDepth += strings.Count(s, "{") - strings.Count(s, "}")
-			if braceDepth < 0 {
-				return nil, false
-			}
-			out = append(out, raw)
-		}
+		return raw, true
+	default:
+		m.braceDepth += strings.Count(trimmed, "{") - strings.Count(trimmed, "}")
+		return raw, m.braceDepth >= 0
 	}
-
-	if diagramType == "" || contentLines == 0 || blockDepth != 0 || braceDepth != 0 {
-		return nil, false
-	}
-	return out, true
 }
 
 func trackSequenceBlockDepth(trimmed string, depth *int) bool {
@@ -173,67 +213,85 @@ func trackSequenceBlockDepth(trimmed string, depth *int) bool {
 }
 
 func sanitizeFlowchartLine(line string, subgraphDepth *int) (string, bool) {
-	lower := strings.ToLower(strings.TrimSpace(line))
-	if strings.HasPrefix(lower, "subgraph ") || lower == "subgraph" {
-		*subgraphDepth++
-		return line, true
-	}
-	if lower == "end" {
-		*subgraphDepth--
-		return line, *subgraphDepth >= 0
-	}
-	for _, kw := range []string{"style ", "classdef ", "class ", "linkstyle ", "click ", "direction "} {
-		if strings.HasPrefix(lower, kw) {
-			return line, true
-		}
+	if handled, ok := handleFlowchartDirective(line, subgraphDepth); handled {
+		return line, ok
 	}
 
 	var b strings.Builder
 	for i := 0; i < len(line); {
-		ch := line[i]
-		if ch == '|' {
-			end := strings.IndexByte(line[i+1:], '|')
-			if end == -1 {
-				return "", false
-			}
-			b.WriteString(line[i : i+end+2])
-			i += end + 2
-			continue
+		seg, next, ok := consumeFlowchartToken(line, i)
+		if !ok {
+			return "", false
 		}
-		if isNodeIDChar(ch) && (i == 0 || !isNodeIDChar(line[i-1])) {
-			start := i
-			for i < len(line) && isNodeIDChar(line[i]) {
-				i++
-			}
-			id := line[start:i]
-			if id == "end" && isFlowchartNodeContext(line, start, i) {
-				id = "endNode"
-			}
-			b.WriteString(id)
-			if i < len(line) && (line[i] == '[' || line[i] == '(' || line[i] == '{') {
-				openTok, closeTok := matchShapeDelimiters(line[i:])
-				innerStart := i + len(openTok)
-				closeIdx := findShapeClose(line, innerStart, openTok, closeTok)
-				if closeIdx == -1 {
-					return "", false
-				}
-				b.WriteString(openTok)
-				b.WriteString(quoteMermaidLabelIfNeeded(line[innerStart:closeIdx]))
-				b.WriteString(closeTok)
-				i = closeIdx + len(closeTok)
-			}
-			continue
-		}
-		b.WriteByte(ch)
-		i++
+		b.WriteString(seg)
+		i = next
 	}
 
 	result := b.String()
 	return result, strings.Count(result, `"`)%2 == 0
 }
 
+func handleFlowchartDirective(line string, subgraphDepth *int) (handled, ok bool) {
+	lower := strings.ToLower(strings.TrimSpace(line))
+	if strings.HasPrefix(lower, "subgraph ") || lower == "subgraph" {
+		*subgraphDepth++
+		return true, true
+	}
+	if lower == "end" {
+		*subgraphDepth--
+		return true, *subgraphDepth >= 0
+	}
+	for _, kw := range flowchartPassThroughKeywords {
+		if strings.HasPrefix(lower, kw) {
+			return true, true
+		}
+	}
+	return false, true
+}
+
+func consumeFlowchartToken(line string, i int) (string, int, bool) {
+	if line[i] == '|' {
+		return consumePipeLabel(line, i)
+	}
+	if isNodeIDStart(line, i) {
+		return consumeFlowchartNode(line, i)
+	}
+	return line[i : i+1], i + 1, true
+}
+
+func consumePipeLabel(line string, start int) (string, int, bool) {
+	end := strings.IndexByte(line[start+1:], '|')
+	if end == -1 {
+		return "", 0, false
+	}
+	next := start + end + 2
+	return line[start:next], next, true
+}
+
+func consumeFlowchartNode(line string, start int) (string, int, bool) {
+	i := start
+	for i < len(line) && isNodeIDChar(line[i]) {
+		i++
+	}
+	id := line[start:i]
+	if id == "end" && isFlowchartNodeContext(line, start, i) {
+		id = "endNode"
+	}
+	if i >= len(line) || !isShapeOpenByte(line[i]) {
+		return id, i, true
+	}
+	openTok, closeTok := matchShapeDelimiters(line[i:])
+	innerStart := i + len(openTok)
+	closeIdx := findShapeClose(line, innerStart, openTok, closeTok)
+	if closeIdx == -1 {
+		return "", 0, false
+	}
+	quoted := openTok + quoteMermaidLabelIfNeeded(line[innerStart:closeIdx]) + closeTok
+	return id + quoted, closeIdx + len(closeTok), true
+}
+
 func isFlowchartNodeContext(line string, start, end int) bool {
-	if end < len(line) && (line[end] == '[' || line[end] == '(' || line[end] == '{') {
+	if end < len(line) && isShapeOpenByte(line[end]) {
 		return true
 	}
 	before, after := strings.TrimSpace(line[:start]), strings.TrimSpace(line[end:])
@@ -243,6 +301,14 @@ func isFlowchartNodeContext(line string, start, end int) bool {
 		}
 	}
 	return false
+}
+
+func isNodeIDStart(line string, i int) bool {
+	return isNodeIDChar(line[i]) && (i == 0 || !isNodeIDChar(line[i-1]))
+}
+
+func isShapeOpenByte(ch byte) bool {
+	return ch == '[' || ch == '(' || ch == '{'
 }
 
 func isNodeIDChar(ch byte) bool {
@@ -270,19 +336,27 @@ func findShapeClose(s string, start int, openTok, closeTok string) int {
 		if inQuote {
 			continue
 		}
-		if len(closeTok) == 2 && depth == 1 && strings.HasPrefix(s[i:], closeTok) {
+		matched, nextDepth := stepShapeClose(s[i:], openCh, closeCh, closeTok, depth)
+		if matched {
 			return i
 		}
-		if s[i] == openCh {
-			depth++
-		} else if s[i] == closeCh {
-			depth--
-			if depth == 0 && len(closeTok) == 1 {
-				return i
-			}
-		}
+		depth = nextDepth
 	}
 	return -1
+}
+
+func stepShapeClose(rest string, openCh, closeCh byte, closeTok string, depth int) (bool, int) {
+	if len(closeTok) == 2 && depth == 1 && strings.HasPrefix(rest, closeTok) {
+		return true, depth
+	}
+	switch rest[0] {
+	case openCh:
+		return false, depth + 1
+	case closeCh:
+		depth--
+		return depth == 0 && len(closeTok) == 1, depth
+	}
+	return false, depth
 }
 
 var mermaidLabelReplacer = strings.NewReplacer(
@@ -305,30 +379,26 @@ func quoteMermaidLabelIfNeeded(label string) string {
 	return `"` + mermaidLabelReplacer.Replace(inner) + `"`
 }
 
-func normalizeAndVerifyLinks(content, docRelPath, docsDir string, validDocs map[string]struct{}, snapshot *analyze.RepoSnapshot) string {
-	lines := strings.Split(strings.ReplaceAll(content, "\r\n", "\n"), "\n")
-	var inFence bool
-	var fenceChar byte
-	var fenceCount int
+type linkResolver struct {
+	docRelPath string
+	docsDir    string
+	validDocs  map[string]struct{}
+	snapshot   *analyze.RepoSnapshot
+}
 
+func (r linkResolver) normalizeAndVerify(content string) string {
+	lines := splitLinesLF(content)
+	var fence fenceState
 	for i, line := range lines {
-		if !inFence {
-			if ch, count, _, ok := tools.ParseFenceOpen(line); ok {
-				inFence, fenceChar, fenceCount = true, ch, count
-				continue
-			}
-		} else {
-			if tools.IsFenceClose(line, fenceChar, fenceCount) {
-				inFence = false
-			}
+		if fence.step(line) {
 			continue
 		}
-		lines[i] = rewriteLinksInLine(line, docRelPath, docsDir, validDocs, snapshot)
+		lines[i] = r.rewriteLine(line)
 	}
 	return strings.Join(lines, "\n")
 }
 
-func rewriteLinksInLine(line, docRelPath, docsDir string, validDocs map[string]struct{}, snapshot *analyze.RepoSnapshot) string {
+func (r linkResolver) rewriteLine(line string) string {
 	var b strings.Builder
 	for i := 0; i < len(line); {
 		if line[i] == '`' {
@@ -337,23 +407,32 @@ func rewriteLinksInLine(line, docRelPath, docsDir string, validDocs map[string]s
 			i = end
 			continue
 		}
-		if line[i] == '[' && (i == 0 || line[i-1] != '!') {
-			labelEnd := findLinkLabelEnd(line, i+1)
-			if labelEnd != -1 && labelEnd+1 < len(line) && line[labelEnd+1] == '(' {
-				targetEnd := strings.IndexByte(line[labelEnd+2:], ')')
-				if targetEnd != -1 {
-					label := line[i+1 : labelEnd]
-					target := strings.TrimSpace(line[labelEnd+2 : labelEnd+2+targetEnd])
-					b.WriteString(resolveMarkdownLink(label, target, docRelPath, docsDir, validDocs, snapshot))
-					i = labelEnd + 2 + targetEnd + 1
-					continue
-				}
-			}
+		if rewritten, next, ok := r.tryRewriteLink(line, i); ok {
+			b.WriteString(rewritten)
+			i = next
+			continue
 		}
 		b.WriteByte(line[i])
 		i++
 	}
 	return b.String()
+}
+
+func (r linkResolver) tryRewriteLink(line string, start int) (string, int, bool) {
+	if line[start] != '[' || (start > 0 && line[start-1] == '!') {
+		return "", 0, false
+	}
+	labelEnd := findLinkLabelEnd(line, start+1)
+	if labelEnd == -1 || labelEnd+1 >= len(line) || line[labelEnd+1] != '(' {
+		return "", 0, false
+	}
+	targetEnd := strings.IndexByte(line[labelEnd+2:], ')')
+	if targetEnd == -1 {
+		return "", 0, false
+	}
+	label := line[start+1 : labelEnd]
+	target := strings.TrimSpace(line[labelEnd+2 : labelEnd+2+targetEnd])
+	return r.resolve(label, target), labelEnd + 2 + targetEnd + 1, true
 }
 
 func skipInlineCode(line string, start int) int {
@@ -390,94 +469,141 @@ func findLinkLabelEnd(line string, start int) int {
 	return -1
 }
 
-func resolveMarkdownLink(label, target, docRelPath, docsDir string, validDocs map[string]struct{}, snapshot *analyze.RepoSnapshot) string {
+func formatMarkdownLink(label, target string) string {
+	return fmt.Sprintf("[%s](%s)", label, target)
+}
+
+func isExternalOrAnchorTarget(target string) bool {
+	if target == "" || strings.HasPrefix(target, "#") {
+		return true
+	}
 	lower := strings.ToLower(target)
-	if target == "" || strings.HasPrefix(target, "#") ||
-		strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://") ||
-		strings.HasPrefix(lower, "mailto:") || strings.HasPrefix(lower, "ftp://") {
-		return fmt.Sprintf("[%s](%s)", label, target)
+	return strings.HasPrefix(lower, "http://") ||
+		strings.HasPrefix(lower, "https://") ||
+		strings.HasPrefix(lower, "mailto:") ||
+		strings.HasPrefix(lower, "ftp://")
+}
+
+func (r linkResolver) resolve(label, target string) string {
+	if isExternalOrAnchorTarget(target) {
+		return formatMarkdownLink(label, target)
 	}
 
 	rawPath, anchor, hasAnchor := strings.Cut(target, "#")
 	rawPath = strings.TrimSpace(rawPath)
 	if rawPath == "" {
-		return fmt.Sprintf("[%s](%s)", label, target)
+		return formatMarkdownLink(label, target)
 	}
 
-	joined := path.Clean(path.Join(path.Dir(docRelPath), rawPath))
-	if _, ok := validDocs[joined]; ok {
-		return fmt.Sprintf("[%s](%s)", label, target)
+	joined := path.Clean(path.Join(path.Dir(r.docRelPath), rawPath))
+	if _, ok := r.validDocs[joined]; ok {
+		return formatMarkdownLink(label, target)
 	}
 
-	if resolved, ok := lookupNormalizedDoc(rawPath, docsDir, validDocs, snapshot); ok {
-		rel := relDocLink(docRelPath, resolved)
+	if resolved, ok := r.lookupNormalized(rawPath); ok {
+		rel := relDocLink(r.docRelPath, resolved)
 		if hasAnchor && anchor != "" {
 			return fmt.Sprintf("[%s](%s#%s)", label, rel, anchor)
 		}
-		return fmt.Sprintf("[%s](%s)", label, rel)
+		return formatMarkdownLink(label, rel)
 	}
 	return label
 }
 
-func lookupNormalizedDoc(rawPath, docsDir string, validDocs map[string]struct{}, snapshot *analyze.RepoSnapshot) (string, bool) {
+func (r linkResolver) lookupNormalized(rawPath string) (string, bool) {
 	cleaned := strings.TrimPrefix(strings.TrimPrefix(path.Clean(filepath.ToSlash(rawPath)), "./"), "/")
-	docsPrefix := strings.Trim(filepath.ToSlash(filepath.Clean(docsDir)), "/")
+	docsPrefix := strings.Trim(filepath.ToSlash(filepath.Clean(r.docsDir)), "/")
 	if docsPrefix != "" && docsPrefix != "." {
 		cleaned = strings.TrimPrefix(cleaned, docsPrefix+"/")
 	}
-	if _, ok := validDocs[cleaned]; ok {
+	if _, ok := r.validDocs[cleaned]; ok {
 		return cleaned, true
 	}
 
+	candidate := normalizeModuleCandidate(cleaned)
+	if r.snapshot == nil {
+		return "", false
+	}
+	mod, ok := r.snapshot.ModuleByPath[candidate]
+	if !ok {
+		return "", false
+	}
+	if _, valid := r.validDocs[mod.DocPath]; valid {
+		return mod.DocPath, true
+	}
+	return "", false
+}
+
+func normalizeModuleCandidate(cleaned string) string {
 	candidate := strings.TrimPrefix(cleaned, "modules/")
 	candidate = strings.TrimSuffix(candidate, "/README.md")
 	candidate = strings.TrimSuffix(candidate, "README.md")
 	candidate = strings.TrimSuffix(candidate, ".md")
 	candidate = strings.Trim(candidate, "/")
 	if candidate == "" || candidate == "root" {
-		candidate = "."
+		return "."
 	}
-
-	if snapshot != nil {
-		if mod, ok := snapshot.ModuleByPath[candidate]; ok {
-			if _, valid := validDocs[mod.DocPath]; valid {
-				return mod.DocPath, true
-			}
-		}
-	}
-	return "", false
+	return candidate
 }
 
 // PruneDocs removes orphaned markdown files and empty directories under <docsDir>/modules/,
 // as well as legacy <docsDir>/.metadata.json and <docsDir>/.lock files if present.
 func PruneDocs(repoRoot, docsDir string, validDocs map[string]struct{}) ([]string, error) {
-	var pruned []string
-
-	for _, legacy := range []string{".metadata.json", ".lock"} {
-		rel := filepath.Join(docsDir, legacy)
-		if tools.FileExistsSafely(repoRoot, rel) {
-			if err := tools.RemoveFileSafely(repoRoot, rel); err != nil {
-				return pruned, fmt.Errorf("remove legacy %s: %w", legacy, err)
-			}
-			pruned = append(pruned, legacy)
-		}
+	pruned, err := pruneLegacyStateFiles(repoRoot, docsDir)
+	if err != nil {
+		return pruned, err
 	}
 
 	docsAbs, err := security.SafeResolve(repoRoot, docsDir)
 	if err != nil {
 		return pruned, err
 	}
+
+	orphanPruned, err := pruneModulesDir(docsAbs, validDocs)
+	pruned = append(pruned, orphanPruned...)
+	if err != nil {
+		return pruned, err
+	}
+
+	sort.Strings(pruned)
+	return pruned, nil
+}
+
+func pruneLegacyStateFiles(repoRoot, docsDir string) ([]string, error) {
+	var pruned []string
+	for _, legacy := range []string{".metadata.json", ".lock"} {
+		rel := filepath.Join(docsDir, legacy)
+		if !tools.FileExistsSafely(repoRoot, rel) {
+			continue
+		}
+		if err := tools.RemoveFileSafely(repoRoot, rel); err != nil {
+			return pruned, fmt.Errorf("remove legacy %s: %w", legacy, err)
+		}
+		pruned = append(pruned, legacy)
+	}
+	return pruned, nil
+}
+
+func pruneModulesDir(docsAbs string, validDocs map[string]struct{}) ([]string, error) {
 	modulesAbs := filepath.Join(docsAbs, "modules")
 	if _, err := os.Stat(modulesAbs); err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			sort.Strings(pruned)
-			return pruned, nil
+			return nil, nil
 		}
-		return pruned, fmt.Errorf("stat modules directory: %w", err)
+		return nil, fmt.Errorf("stat modules directory: %w", err)
 	}
 
-	var dirs []string
-	err = filepath.WalkDir(modulesAbs, func(p string, d os.DirEntry, walkErr error) error {
+	pruned, dirs, err := walkAndPruneOrphans(docsAbs, modulesAbs, validDocs)
+	if err != nil {
+		return pruned, err
+	}
+	removeEmptyDirs(dirs)
+	return pruned, nil
+}
+
+func walkAndPruneOrphans(docsAbs, modulesAbs string, validDocs map[string]struct{}) ([]string, []string, error) {
+	var pruned, dirs []string
+	err := filepath.WalkDir(modulesAbs, func(p string, d os.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
 		}
@@ -487,27 +613,31 @@ func PruneDocs(repoRoot, docsDir string, validDocs map[string]struct{}) ([]strin
 			}
 			return nil
 		}
-		if !strings.EqualFold(filepath.Ext(d.Name()), ".md") {
-			return nil
-		}
-		relToDocs, err := filepath.Rel(docsAbs, p)
-		if err != nil {
-			return err
-		}
-		slashRel := filepath.ToSlash(relToDocs)
-		if _, keep := validDocs[slashRel]; keep {
-			return nil
-		}
-		if err := os.Remove(p); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return fmt.Errorf("remove orphan doc %s: %w", slashRel, err)
-		}
-		pruned = append(pruned, slashRel)
-		return nil
+		return pruneModuleDocEntry(docsAbs, p, d.Name(), validDocs, &pruned)
 	})
-	if err != nil {
-		return pruned, err
-	}
+	return pruned, dirs, err
+}
 
+func pruneModuleDocEntry(docsAbs, p, name string, validDocs map[string]struct{}, pruned *[]string) error {
+	if !strings.EqualFold(filepath.Ext(name), ".md") {
+		return nil
+	}
+	relToDocs, err := filepath.Rel(docsAbs, p)
+	if err != nil {
+		return err
+	}
+	slashRel := filepath.ToSlash(relToDocs)
+	if _, keep := validDocs[slashRel]; keep {
+		return nil
+	}
+	if err := os.Remove(p); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("remove orphan doc %s: %w", slashRel, err)
+	}
+	*pruned = append(*pruned, slashRel)
+	return nil
+}
+
+func removeEmptyDirs(dirs []string) {
 	sort.Slice(dirs, func(i, j int) bool {
 		return strings.Count(dirs[i], string(filepath.Separator)) > strings.Count(dirs[j], string(filepath.Separator))
 	})
@@ -516,7 +646,4 @@ func PruneDocs(repoRoot, docsDir string, validDocs map[string]struct{}) ([]strin
 			_ = os.Remove(dir)
 		}
 	}
-
-	sort.Strings(pruned)
-	return pruned, nil
 }

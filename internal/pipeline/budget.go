@@ -122,17 +122,6 @@ func splitStructuralBlocks(content string) []string {
 	prevWasBlank := false
 	prevWasComment := false
 
-	flush := func() {
-		if len(cur) == 0 {
-			return
-		}
-		block := strings.Trim(strings.Join(cur, "\n"), "\n")
-		if block != "" {
-			blocks = append(blocks, block)
-		}
-		cur = nil
-	}
-
 	for _, line := range lines {
 		trimmed := strings.TrimSpace(line)
 		if trimmed == "" {
@@ -144,15 +133,29 @@ func splitStructuralBlocks(content string) []string {
 			continue
 		}
 
-		if len(cur) > 0 && (prevWasBlank || (!prevWasComment && isTopLevelBoundary(line))) {
-			flush()
+		if len(cur) > 0 && startsNewBlock(line, prevWasBlank, prevWasComment) {
+			blocks = appendStructuralBlock(blocks, cur)
+			cur = nil
 		}
 
 		cur = append(cur, line)
 		prevWasBlank = false
 		prevWasComment = isCommentOrAttrLine(trimmed)
 	}
-	flush()
+	return appendStructuralBlock(blocks, cur)
+}
+
+func startsNewBlock(line string, prevWasBlank, prevWasComment bool) bool {
+	return prevWasBlank || (!prevWasComment && isTopLevelBoundary(line))
+}
+
+func appendStructuralBlock(blocks, cur []string) []string {
+	if len(cur) == 0 {
+		return blocks
+	}
+	if block := strings.Trim(strings.Join(cur, "\n"), "\n"); block != "" {
+		return append(blocks, block)
+	}
 	return blocks
 }
 

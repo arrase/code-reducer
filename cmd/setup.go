@@ -50,75 +50,128 @@ func RunSetupFlow(ctx context.Context, repoRoot string, in io.Reader, out io.Wri
 	if err != nil {
 		return fmt.Errorf("read Ollama URL: %w", err)
 	}
-	if !strings.Contains(ollamaURL, "://") {
-		ollamaURL = "http://" + ollamaURL
-	}
+	ollamaURL = normalizeSetupOllamaURL(ollamaURL)
 
+	chosenModel, err := selectSetupModel(ctx, reader, out, ollamaURL, current.Model)
+	if err != nil {
+		return err
+	}
+	inspectSetupModel(ctx, out, ollamaURL, chosenModel, current.Sampling)
+
+	saveCfg, err := promptSetupConfig(reader, out, current, ollamaURL, chosenModel)
+	if err != nil {
+		return err
+	}
+	if err := config.Save(repoRoot, saveCfg); err != nil {
+		return fmt.Errorf("save %s: %w", config.ConfigFileName, err)
+	}
+	fmt.Fprintf(out, "Saved minimal configuration to %s\n", config.ConfigFileName)
+	return nil
+}
+
+func normalizeSetupOllamaURL(raw string) string {
+	s := strings.TrimRight(strings.TrimSpace(raw), "/")
+	if s == "" {
+		return config.DefaultOllamaURL
+	}
+	if strings.Contains(s, "://") {
+		return s
+	}
+	if strings.HasPrefix(s, ":") {
+		return "http://localhost" + s
+	}
+	if rest, ok := cutLoopbackPrefix(s, "localhost"); ok {
+		return "http://localhost" + rest
+	}
+	if rest, ok := cutLoopbackPrefix(s, "127.0.0.1"); ok {
+		return "http://127.0.0.1" + rest
+	}
+	if rest, ok := cutLoopbackPrefix(s, "[::1]"); ok {
+		return "http://[::1]" + rest
+	}
+	return "https://" + s
+}
+
+func cutLoopbackPrefix(s, host string) (string, bool) {
+	rest, ok := strings.CutPrefix(s, host)
+	if !ok {
+		return "", false
+	}
+	return rest, rest == "" || rest[0] == ':' || rest[0] == '/'
+}
+
+func selectSetupModel(ctx context.Context, reader *bufio.Reader, out io.Writer, ollamaURL, currentModel string) (string, error) {
 	models, listErr := ollama.ListModels(ctx, ollamaURL)
 	if listErr != nil {
 		fmt.Fprintf(out, "Note: could not list models from %s (%v)\n", ollamaURL, listErr)
 	} else if len(models) > 0 {
 		fmt.Fprintln(out, "Available Ollama models:")
 		for i, m := range models {
-			meta := formatModelDetails(m)
-			fmt.Fprintf(out, "  [%d] %s%s\n", i+1, m.Name, meta)
+			fmt.Fprintf(out, "  [%d] %s%s\n", i+1, m.Name, formatModelDetails(m))
 		}
 	}
 
-	defaultModel := current.Model
-	if defaultModel == "" && len(models) > 0 {
-		defaultModel = models[0].Name
-	}
-
+	defaultModel := currentModel
 	modelPrompt := "Model name"
 	if len(models) > 0 {
 		modelPrompt = "Model name or number"
-	}
-	modelInput, err := promptString(reader, out, modelPrompt, defaultModel)
-	if err != nil {
-		return fmt.Errorf("read model name: %w", err)
-	}
-	chosenModel := resolveModelChoice(modelInput, models)
-	if chosenModel == "" {
-		return fmt.Errorf("model name cannot be empty")
-	}
-
-	if profile, inspectErr := ollama.Inspect(ctx, ollamaURL, chosenModel, "auto", current.Sampling); inspectErr != nil {
-		fmt.Fprintf(out, "Note: could not inspect %q (%v)\n", chosenModel, inspectErr)
-	} else {
-		fmt.Fprintf(out, "Profile: %s\n", profile.Summary())
-		if profile.Thinking != nil {
-			vals := make([]string, len(profile.Thinking.Values))
-			for i := range profile.Thinking.Values {
-				vals[i] = profile.Thinking.Values[i].String()
-			}
-			fmt.Fprintf(out, "Thinking: values=[%s] default=%s\n", strings.Join(vals, ", "), profile.Thinking.Default.String())
+		if defaultModel == "" {
+			defaultModel = models[0].Name
 		}
 	}
 
+	modelInput, err := promptString(reader, out, modelPrompt, defaultModel)
+	if err != nil {
+		return "", fmt.Errorf("read model name: %w", err)
+	}
+	chosenModel := resolveModelChoice(modelInput, models)
+	if chosenModel == "" {
+		return "", fmt.Errorf("model name cannot be empty")
+	}
+	return chosenModel, nil
+}
+
+func inspectSetupModel(ctx context.Context, out io.Writer, ollamaURL, chosenModel string, sampling ollama.SamplingParams) {
+	profile, err := ollama.Inspect(ctx, ollamaURL, chosenModel, "auto", sampling)
+	if err != nil {
+		fmt.Fprintf(out, "Note: could not inspect %q (%v)\n", chosenModel, err)
+		return
+	}
+	fmt.Fprintf(out, "Profile: %s\n", profile.Summary())
+	if profile.Thinking == nil {
+		return
+	}
+	vals := make([]string, len(profile.Thinking.Values))
+	for i := range profile.Thinking.Values {
+		vals[i] = profile.Thinking.Values[i].String()
+	}
+	fmt.Fprintf(out, "Thinking: values=[%s] default=%s\n", strings.Join(vals, ", "), profile.Thinking.Default.String())
+}
+
+func promptSetupConfig(reader *bufio.Reader, out io.Writer, current config.Config, ollamaURL, chosenModel string) (config.Config, error) {
 	numCtx, err := promptString(reader, out, "Context window (auto, max, or integer)", current.NumCtx)
 	if err != nil {
-		return fmt.Errorf("read num_ctx: %w", err)
+		return config.Config{}, fmt.Errorf("read num_ctx: %w", err)
 	}
 	reasoningEffort, err := promptString(reader, out, "Synthesis reasoning effort (off, low, medium, high, default)", current.ReasoningEffort)
 	if err != nil {
-		return fmt.Errorf("read reasoning_effort: %w", err)
+		return config.Config{}, fmt.Errorf("read reasoning_effort: %w", err)
 	}
 	extractEffort, err := promptString(reader, out, "Extraction reasoning effort (off, low, default)", current.ExtractReasoningEffort)
 	if err != nil {
-		return fmt.Errorf("read extract_reasoning_effort: %w", err)
+		return config.Config{}, fmt.Errorf("read extract_reasoning_effort: %w", err)
 	}
 	docsDir, err := promptString(reader, out, "Documentation directory", current.DocsDir)
 	if err != nil {
-		return fmt.Errorf("read docs_dir: %w", err)
+		return config.Config{}, fmt.Errorf("read docs_dir: %w", err)
 	}
 	language, err := promptString(reader, out, "Documentation language", current.Language)
 	if err != nil {
-		return fmt.Errorf("read language: %w", err)
+		return config.Config{}, fmt.Errorf("read language: %w", err)
 	}
 	ignores, err := promptStringList(reader, out, "Extra ignore patterns (comma-separated, 'clear' to empty)", current.Ignore)
 	if err != nil {
-		return fmt.Errorf("read ignore patterns: %w", err)
+		return config.Config{}, fmt.Errorf("read ignore patterns: %w", err)
 	}
 
 	saveCfg := config.Config{
@@ -139,12 +192,7 @@ func RunSetupFlow(ctx context.Context, repoRoot string, in io.Reader, out io.Wri
 	if current.KeepAlive != "" && current.KeepAlive != config.DefaultKeepAlive {
 		saveCfg.KeepAlive = current.KeepAlive
 	}
-
-	if err := config.Save(repoRoot, saveCfg); err != nil {
-		return fmt.Errorf("save %s: %w", config.ConfigFileName, err)
-	}
-	fmt.Fprintf(out, "Saved minimal configuration to %s\n", config.ConfigFileName)
-	return nil
+	return saveCfg, nil
 }
 
 func loadInitialSetupConfig(repoRoot string) config.Config {

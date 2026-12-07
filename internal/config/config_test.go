@@ -202,3 +202,23 @@ func TestResolveValidationErrors(t *testing.T) {
 		}
 	})
 }
+
+func TestNormalizeOllamaURL(t *testing.T) {
+	cases := []struct {
+		raw  string
+		want string
+	}{
+		{"", DefaultOllamaURL},
+		{":11434", "http://localhost:11434"},
+		{"localhost:11434/", "http://localhost:11434"},
+		{"127.0.0.1:11435", "http://127.0.0.1:11435"},
+		{"[::1]:11434", "http://[::1]:11434"},
+		{"ollama.example.com:11434", "https://ollama.example.com:11434"},
+		{"http://192.168.1.10:11434/", "http://192.168.1.10:11434"},
+	}
+	for _, tc := range cases {
+		if got := normalizeOllamaURL(tc.raw); got != tc.want {
+			t.Errorf("normalizeOllamaURL(%q) = %q, want %q", tc.raw, got, tc.want)
+		}
+	}
+}

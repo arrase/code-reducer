@@ -172,22 +172,7 @@ func formatGoStruct(fset *token.FileSet, name string, st *ast.StructType) string
 
 	var exported []string
 	for _, field := range st.Fields.List {
-		fieldType := collapseSpaces(formatASTNode(fset, field.Type))
-		tag := ""
-		if field.Tag != nil {
-			tag = " " + field.Tag.Value
-		}
-		if len(field.Names) == 0 {
-			if isExportedTypeExpr(field.Type) {
-				exported = append(exported, fieldType+tag)
-			}
-			continue
-		}
-		for _, ident := range field.Names {
-			if ast.IsExported(ident.Name) {
-				exported = append(exported, ident.Name+" "+fieldType+tag)
-			}
-		}
+		exported = appendExportedStructFields(fset, field, exported)
 	}
 
 	if len(exported) == 0 {
@@ -198,6 +183,26 @@ func formatGoStruct(fset *token.FileSet, name string, st *ast.StructType) string
 		exported = append(exported[:maxStructFields], fmt.Sprintf("... (+%d more)", extra))
 	}
 	return fmt.Sprintf("type %s struct { %s }", name, strings.Join(exported, "; "))
+}
+
+func appendExportedStructFields(fset *token.FileSet, field *ast.Field, dst []string) []string {
+	fieldType := collapseSpaces(formatASTNode(fset, field.Type))
+	tag := ""
+	if field.Tag != nil {
+		tag = " " + field.Tag.Value
+	}
+	if len(field.Names) == 0 {
+		if isExportedTypeExpr(field.Type) {
+			return append(dst, fieldType+tag)
+		}
+		return dst
+	}
+	for _, ident := range field.Names {
+		if ast.IsExported(ident.Name) {
+			dst = append(dst, ident.Name+" "+fieldType+tag)
+		}
+	}
+	return dst
 }
 
 func isExportedTypeExpr(expr ast.Expr) bool {
@@ -254,38 +259,48 @@ func extractGoValues(fset *token.FileSet, baseName string, d *ast.GenDecl) []Sym
 		if !ok {
 			continue
 		}
-		doc := vs.Doc.Text()
-		if doc == "" && len(d.Specs) == 1 {
-			doc = d.Doc.Text()
-		}
-		typeStr := ""
-		if vs.Type != nil {
-			typeStr = collapseSpaces(formatASTNode(fset, vs.Type))
-		}
-
-		for i, ident := range vs.Names {
-			if !ast.IsExported(ident.Name) {
-				continue
-			}
-			valStr := ""
-			if i < len(vs.Values) {
-				rawVal := formatASTNode(fset, vs.Values[i])
-				if !strings.Contains(rawVal, "\n") && len([]rune(rawVal)) <= maxLiteralRunes {
-					valStr = rawVal
-				}
-			}
-			sig := formatGoValueSignature(kind, ident.Name, typeStr, valStr)
-			syms = append(syms, Symbol{
-				Name:      ident.Name,
-				Kind:      kind,
-				Signature: sig,
-				File:      baseName,
-				Line:      fset.Position(ident.Pos()).Line,
-				Doc:       firstSentence(doc),
-			})
-		}
+		syms = append(syms, extractGoValueSpec(fset, baseName, kind, d, vs)...)
 	}
 	return syms
+}
+
+func extractGoValueSpec(fset *token.FileSet, baseName, kind string, d *ast.GenDecl, vs *ast.ValueSpec) []Symbol {
+	doc := vs.Doc.Text()
+	if doc == "" && len(d.Specs) == 1 {
+		doc = d.Doc.Text()
+	}
+	typeStr := ""
+	if vs.Type != nil {
+		typeStr = collapseSpaces(formatASTNode(fset, vs.Type))
+	}
+
+	var syms []Symbol
+	for i, ident := range vs.Names {
+		if !ast.IsExported(ident.Name) {
+			continue
+		}
+		valStr := formatInlineValue(fset, vs.Values, i)
+		syms = append(syms, Symbol{
+			Name:      ident.Name,
+			Kind:      kind,
+			Signature: formatGoValueSignature(kind, ident.Name, typeStr, valStr),
+			File:      baseName,
+			Line:      fset.Position(ident.Pos()).Line,
+			Doc:       firstSentence(doc),
+		})
+	}
+	return syms
+}
+
+func formatInlineValue(fset *token.FileSet, values []ast.Expr, idx int) string {
+	if idx >= len(values) {
+		return ""
+	}
+	rawVal := formatASTNode(fset, values[idx])
+	if strings.Contains(rawVal, "\n") || len([]rune(rawVal)) > maxLiteralRunes {
+		return ""
+	}
+	return rawVal
 }
 
 func formatGoValueSignature(kind, name, typeStr, valStr string) string {

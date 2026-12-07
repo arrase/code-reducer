@@ -8,7 +8,34 @@ import (
 	"time"
 )
 
-func TestStorePutGetPruneCleanAndStats(t *testing.T) {
+func openTestStore(t *testing.T) *Store {
+	t.Helper()
+	store, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("Open failed: %v", err)
+	}
+	return store
+}
+
+func seedTestEntries(t *testing.T, store *Store) (k1, k2, k3 string) {
+	t.Helper()
+	k1 = HashStrings("entry-1")
+	k2 = HashStrings("entry-2")
+	k3 = HashStrings("entry-3")
+	entries := []Entry{
+		{Key: k1, Kind: "file", Target: "a.go", Content: "brief a"},
+		{Key: k2, Kind: "module", Target: "internal/ollama", Content: "module doc"},
+		{Key: k3, Kind: "file", Target: "b.go", Content: "brief b", CreatedAt: time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)},
+	}
+	for _, e := range entries {
+		if err := store.Put(e); err != nil {
+			t.Fatalf("Put(%s) failed: %v", e.Key, err)
+		}
+	}
+	return k1, k2, k3
+}
+
+func TestStorePutGetAndStats(t *testing.T) {
 	repoRoot := t.TempDir()
 	store, err := Open(repoRoot)
 	if err != nil {
@@ -21,31 +48,15 @@ func TestStorePutGetPruneCleanAndStats(t *testing.T) {
 	}
 
 	k1 := HashStrings("entry-1")
-	k2 := HashStrings("entry-2")
-	k3 := HashStrings("entry-3")
-
-	// Miss before Put.
 	if _, ok, err := store.Get(k1); err != nil || ok {
 		t.Fatalf("expected miss for %s, got ok=%v err=%v", k1, ok, err)
 	}
 
-	e1 := Entry{Key: k1, Kind: "file", Target: "a.go", Content: "brief a"}
-	e2 := Entry{Key: k2, Kind: "module", Target: "internal/ollama", Content: "module doc"}
-	e3 := Entry{Key: k3, Kind: "file", Target: "b.go", Content: "brief b", CreatedAt: time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)}
+	k1, _, _ = seedTestEntries(t, store)
 
-	for _, e := range []Entry{e1, e2, e3} {
-		if err := store.Put(e); err != nil {
-			t.Fatalf("Put(%s) failed: %v", e.Key, err)
-		}
-	}
-
-	// Verify file exists at exact content-addressed path and no leftover temp files remain.
 	entriesOnDisk, err := os.ReadDir(store.Dir())
-	if err != nil {
-		t.Fatalf("ReadDir failed: %v", err)
-	}
-	if len(entriesOnDisk) != 3 {
-		t.Fatalf("expected 3 files in cache dir, got %d", len(entriesOnDisk))
+	if err != nil || len(entriesOnDisk) != 3 {
+		t.Fatalf("expected 3 files in cache dir, got %d (err=%v)", len(entriesOnDisk), err)
 	}
 
 	got1, ok, err := store.Get(k1)
@@ -57,20 +68,18 @@ func TestStorePutGetPruneCleanAndStats(t *testing.T) {
 	}
 
 	stats, err := store.Stats()
-	if err != nil {
-		t.Fatalf("Stats failed: %v", err)
+	if err != nil || stats.Entries != 3 || stats.TotalBytes <= 0 || stats.ByKind["file"] != 2 || stats.ByKind["module"] != 1 {
+		t.Fatalf("unexpected stats: %+v (err=%v)", stats, err)
 	}
-	if stats.Entries != 3 || stats.TotalBytes <= 0 || stats.ByKind["file"] != 2 || stats.ByKind["module"] != 1 {
-		t.Fatalf("unexpected stats: %+v", stats)
-	}
+}
 
-	// Prune keeps only active keys.
+func TestStorePruneAndClean(t *testing.T) {
+	store := openTestStore(t)
+	k1, k2, _ := seedTestEntries(t, store)
+
 	removed, err := store.Prune(map[string]struct{}{k2: {}})
-	if err != nil {
-		t.Fatalf("Prune failed: %v", err)
-	}
-	if removed != 2 {
-		t.Fatalf("Prune removed %d, want 2", removed)
+	if err != nil || removed != 2 {
+		t.Fatalf("Prune removed %d (err=%v), want 2", removed, err)
 	}
 	if _, ok, err := store.Get(k1); err != nil || ok {
 		t.Fatalf("k1 should be pruned, got ok=%v err=%v", ok, err)
@@ -79,20 +88,13 @@ func TestStorePutGetPruneCleanAndStats(t *testing.T) {
 		t.Fatalf("k2 should remain after prune, got ok=%v err=%v", ok, err)
 	}
 
-	// Clean removes all remaining entries.
 	cleaned, err := store.Clean()
-	if err != nil {
-		t.Fatalf("Clean failed: %v", err)
+	if err != nil || cleaned != 1 {
+		t.Fatalf("Clean removed %d (err=%v), want 1", cleaned, err)
 	}
-	if cleaned != 1 {
-		t.Fatalf("Clean removed %d, want 1", cleaned)
-	}
-	stats, err = store.Stats()
-	if err != nil {
-		t.Fatalf("Stats after clean failed: %v", err)
-	}
-	if stats.Entries != 0 || stats.TotalBytes != 0 {
-		t.Fatalf("expected empty stats after clean, got %+v", stats)
+	stats, err := store.Stats()
+	if err != nil || stats.Entries != 0 || stats.TotalBytes != 0 {
+		t.Fatalf("expected empty stats after clean, got %+v (err=%v)", stats, err)
 	}
 }
 

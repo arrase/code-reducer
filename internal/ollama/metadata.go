@@ -18,6 +18,7 @@ const (
 	highContextWarnLimit = 131072
 	metadataHTTPTimeout  = 30 * time.Second
 	maxErrorBodyBytes    = 4096
+	paramRepeatPenalty   = "repeat_penalty"
 )
 
 // ThinkValue represents Ollama's polymorphic "think" field (bool or level string).
@@ -196,44 +197,62 @@ func (p *ModelProfile) ResolveThink(effort string) (*ThinkValue, string) {
 	}
 
 	token := strings.TrimSpace(strings.ToLower(effort))
-
 	if p.Thinking == nil {
-		switch {
-		case isDefaultAlias(token), isOnAlias(token):
-			return ThinkBool(true), ""
-		case isOffAlias(token):
-			return ThinkBool(false), ""
-		default:
-			return ThinkLevel(strings.TrimSpace(effort)), ""
-		}
+		return resolveLegacyThink(effort, token), ""
 	}
+	return p.resolveConfiguredThink(effort, token)
+}
 
+func resolveLegacyThink(effort, token string) *ThinkValue {
+	switch {
+	case isDefaultAlias(token), isOnAlias(token):
+		return ThinkBool(true)
+	case isOffAlias(token):
+		return ThinkBool(false)
+	default:
+		return ThinkLevel(strings.TrimSpace(effort))
+	}
+}
+
+func (p *ModelProfile) resolveConfiguredThink(effort, token string) (*ThinkValue, string) {
 	fallback := p.defaultThink()
 	switch {
 	case isDefaultAlias(token):
 		return fallback, ""
 	case isOffAlias(token):
-		for i := range p.Thinking.Values {
-			if v := &p.Thinking.Values[i]; v.Bool != nil && !*v.Bool {
-				return ThinkBool(false), ""
-			}
+		if hasThinkBool(p.Thinking.Values, false) {
+			return ThinkBool(false), ""
 		}
 		return fallback, fmt.Sprintf("model %q does not support disabling thinking; falling back to %s", p.Name, fallback.String())
 	case isOnAlias(token):
-		for i := range p.Thinking.Values {
-			if v := &p.Thinking.Values[i]; v.Bool != nil && *v.Bool {
-				return ThinkBool(true), ""
-			}
+		if hasThinkBool(p.Thinking.Values, true) {
+			return ThinkBool(true), ""
 		}
 		return fallback, ""
 	default:
-		for i := range p.Thinking.Values {
-			if v := &p.Thinking.Values[i]; v.Bool == nil && strings.EqualFold(v.Level, token) {
-				return ThinkLevel(v.Level), ""
-			}
+		if level, ok := findThinkLevel(p.Thinking.Values, token); ok {
+			return ThinkLevel(level), ""
 		}
 		return fallback, fmt.Sprintf("model %q does not support thinking effort %q (supported: %s); falling back to %s", p.Name, effort, formatThinkValues(p.Thinking.Values), fallback.String())
 	}
+}
+
+func hasThinkBool(vals []ThinkValue, target bool) bool {
+	for i := range vals {
+		if v := &vals[i]; v.Bool != nil && *v.Bool == target {
+			return true
+		}
+	}
+	return false
+}
+
+func findThinkLevel(vals []ThinkValue, token string) (string, bool) {
+	for i := range vals {
+		if v := &vals[i]; v.Bool == nil && strings.EqualFold(v.Level, token) {
+			return v.Level, true
+		}
+	}
+	return "", false
 }
 
 func (p *ModelProfile) defaultThink() *ThinkValue {
@@ -266,7 +285,7 @@ func (p *ModelProfile) Summary() string {
 	}
 	appendFloat("min_p", p.Sampling.MinP)
 	appendFloat("presence_penalty", p.Sampling.PresencePenalty)
-	appendFloat("repeat_penalty", p.Sampling.RepeatPenalty)
+	appendFloat(paramRepeatPenalty, p.Sampling.RepeatPenalty)
 
 	paramsSummary := "default"
 	if len(paramParts) > 0 {
@@ -394,104 +413,113 @@ func resolveMaxContext(modelInfo map[string]any, modelfileNumCtx int) int {
 
 func resolveNumCtx(spec string, maxCtx, modelfileNumCtx int) (int, []string, error) {
 	norm := strings.TrimSpace(strings.ToLower(spec))
-	var warnings []string
 
 	switch norm {
 	case "max":
-		if maxCtx == 0 {
-			warnings = append(warnings, fmt.Sprintf("model reported no context_length; using fallback num_ctx=%d", fallbackContext))
-			return fallbackContext, warnings, nil
-		}
-		if maxCtx > highContextWarnLimit {
-			warnings = append(warnings, fmt.Sprintf("num_ctx=%d exceeds %d; high KV-cache memory usage possible", maxCtx, highContextWarnLimit))
-		}
-		return maxCtx, warnings, nil
-
+		numCtx, warnings := resolveMaxNumCtx(maxCtx)
+		return numCtx, warnings, nil
 	case "", "auto":
-		if modelfileNumCtx > 0 {
-			if maxCtx > 0 && modelfileNumCtx > maxCtx {
-				warnings = append(warnings, fmt.Sprintf("modelfile num_ctx=%d exceeds model max_context=%d; clamped to %d", modelfileNumCtx, maxCtx, maxCtx))
-				return maxCtx, warnings, nil
-			}
-			return modelfileNumCtx, warnings, nil
-		}
-		if maxCtx > 0 {
-			return min(defaultAutoContext, maxCtx), warnings, nil
-		}
-		return fallbackContext, warnings, nil
-
+		numCtx, warnings := resolveAutoNumCtx(maxCtx, modelfileNumCtx)
+		return numCtx, warnings, nil
 	default:
-		n, err := strconv.Atoi(norm)
-		if err != nil || n <= 0 {
-			return 0, nil, fmt.Errorf("invalid num_ctx %q: must be \"auto\", \"max\", or a positive integer", spec)
-		}
-		if maxCtx > 0 && n > maxCtx {
-			warnings = append(warnings, fmt.Sprintf("requested num_ctx=%d exceeds model max_context=%d; clamped to %d", n, maxCtx, maxCtx))
-			return maxCtx, warnings, nil
-		}
-		return n, warnings, nil
+		return resolveExplicitNumCtx(spec, norm, maxCtx)
 	}
 }
 
-func resolveSampling(profile *ModelProfile, overrides SamplingParams, showParams, modelfileParams map[string]string, modelInfo map[string]any) {
-	resolveFloat := func(name, ggufKey string, override *float64) *float64 {
-		if override != nil {
-			v := *override
-			profile.ParamSources[name] = "config"
-			return &v
+func resolveMaxNumCtx(maxCtx int) (int, []string) {
+	if maxCtx == 0 {
+		return fallbackContext, []string{
+			fmt.Sprintf("model reported no context_length; using fallback num_ctx=%d", fallbackContext),
 		}
-		if raw, ok := showParams[name]; ok {
-			if v, err := strconv.ParseFloat(raw, 64); err == nil {
-				profile.ParamSources[name] = "parameters"
-				return &v
-			}
-		}
-		if raw, ok := modelfileParams[name]; ok {
-			if v, err := strconv.ParseFloat(raw, 64); err == nil {
-				profile.ParamSources[name] = "modelfile"
-				return &v
-			}
-		}
-		if v, ok := anyToFloat(modelInfo[ggufKey]); ok {
-			profile.ParamSources[name] = "gguf"
-			return &v
-		}
-		return nil
 	}
+	if maxCtx > highContextWarnLimit {
+		return maxCtx, []string{
+			fmt.Sprintf("num_ctx=%d exceeds %d; high KV-cache memory usage possible", maxCtx, highContextWarnLimit),
+		}
+	}
+	return maxCtx, nil
+}
 
-	resolveInt := func(name, ggufKey string, override *int) *int {
-		if override != nil {
-			v := *override
-			profile.ParamSources[name] = "config"
-			return &v
-		}
-		if raw, ok := showParams[name]; ok {
-			if v, err := strconv.Atoi(raw); err == nil {
-				profile.ParamSources[name] = "parameters"
-				return &v
+func resolveAutoNumCtx(maxCtx, modelfileNumCtx int) (int, []string) {
+	if modelfileNumCtx > 0 {
+		if maxCtx > 0 && modelfileNumCtx > maxCtx {
+			return maxCtx, []string{
+				fmt.Sprintf("modelfile num_ctx=%d exceeds model max_context=%d; clamped to %d", modelfileNumCtx, maxCtx, maxCtx),
 			}
 		}
-		if raw, ok := modelfileParams[name]; ok {
-			if v, err := strconv.Atoi(raw); err == nil {
-				profile.ParamSources[name] = "modelfile"
-				return &v
-			}
-		}
-		if v, ok := anyToInt(modelInfo[ggufKey]); ok {
-			profile.ParamSources[name] = "gguf"
-			return &v
-		}
-		return nil
+		return modelfileNumCtx, nil
+	}
+	if maxCtx > 0 {
+		return min(defaultAutoContext, maxCtx), nil
+	}
+	return fallbackContext, nil
+}
+
+func resolveExplicitNumCtx(spec, norm string, maxCtx int) (int, []string, error) {
+	n, err := strconv.Atoi(norm)
+	if err != nil || n <= 0 {
+		return 0, nil, fmt.Errorf("invalid num_ctx %q: must be \"auto\", \"max\", or a positive integer", spec)
+	}
+	if maxCtx > 0 && n > maxCtx {
+		return maxCtx, []string{
+			fmt.Sprintf("requested num_ctx=%d exceeds model max_context=%d; clamped to %d", n, maxCtx, maxCtx),
+		}, nil
+	}
+	return n, nil, nil
+}
+
+type samplingSources struct {
+	paramSources    map[string]string
+	showParams      map[string]string
+	modelfileParams map[string]string
+	modelInfo       map[string]any
+}
+
+func resolveSampling(profile *ModelProfile, overrides SamplingParams, showParams, modelfileParams map[string]string, modelInfo map[string]any) {
+	src := &samplingSources{
+		paramSources:    profile.ParamSources,
+		showParams:      showParams,
+		modelfileParams: modelfileParams,
+		modelInfo:       modelInfo,
 	}
 
 	profile.Sampling = SamplingParams{
-		Temperature:     resolveFloat("temperature", "general.sampling.temp", overrides.Temperature),
-		TopP:            resolveFloat("top_p", "general.sampling.top_p", overrides.TopP),
-		TopK:            resolveInt("top_k", "general.sampling.top_k", overrides.TopK),
-		MinP:            resolveFloat("min_p", "general.sampling.min_p", overrides.MinP),
-		PresencePenalty: resolveFloat("presence_penalty", "general.sampling.penalty_present", overrides.PresencePenalty),
-		RepeatPenalty:   resolveFloat("repeat_penalty", "general.sampling.penalty_repeat", overrides.RepeatPenalty),
+		Temperature:     resolveSamplingParam(src, "temperature", "general.sampling.temp", overrides.Temperature, parseFloat64, anyToFloat),
+		TopP:            resolveSamplingParam(src, "top_p", "general.sampling.top_p", overrides.TopP, parseFloat64, anyToFloat),
+		TopK:            resolveSamplingParam(src, "top_k", "general.sampling.top_k", overrides.TopK, strconv.Atoi, anyToInt),
+		MinP:            resolveSamplingParam(src, "min_p", "general.sampling.min_p", overrides.MinP, parseFloat64, anyToFloat),
+		PresencePenalty: resolveSamplingParam(src, "presence_penalty", "general.sampling.penalty_present", overrides.PresencePenalty, parseFloat64, anyToFloat),
+		RepeatPenalty:   resolveSamplingParam(src, paramRepeatPenalty, "general.sampling.penalty_repeat", overrides.RepeatPenalty, parseFloat64, anyToFloat),
 	}
+}
+
+func resolveSamplingParam[T any](src *samplingSources, name, ggufKey string, override *T, parse func(string) (T, error), fromAny func(any) (T, bool)) *T {
+	if override != nil {
+		v := *override
+		src.paramSources[name] = "config"
+		return &v
+	}
+	if raw, ok := src.showParams[name]; ok {
+		if v, err := parse(raw); err == nil {
+			src.paramSources[name] = "parameters"
+			return &v
+		}
+	}
+	if raw, ok := src.modelfileParams[name]; ok {
+		if v, err := parse(raw); err == nil {
+			src.paramSources[name] = "modelfile"
+			return &v
+		}
+	}
+	if v, ok := fromAny(src.modelInfo[ggufKey]); ok {
+		src.paramSources[name] = "gguf"
+		return &v
+	}
+	return nil
+}
+
+func parseFloat64(s string) (float64, error) {
+	return strconv.ParseFloat(s, 64)
 }
 
 func parseParameterLines(text string, requireKeyword bool) map[string]string {
@@ -500,44 +528,51 @@ func parseParameterLines(text string, requireKeyword bool) map[string]string {
 
 	for line := range strings.SplitSeq(text, "\n") {
 		trimmed := strings.TrimSpace(line)
-		if requireKeyword {
-			if strings.Count(trimmed, `"""`)%2 == 1 {
-				inTripleQuote = !inTripleQuote
-				continue
-			}
-			if inTripleQuote {
-				continue
-			}
+		if requireKeyword && updateTripleQuoteState(trimmed, &inTripleQuote) {
+			continue
 		}
 		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
 			continue
 		}
-
-		fields := strings.Fields(trimmed)
-		var key, val string
-		if requireKeyword {
-			if len(fields) < 3 || !strings.EqualFold(fields[0], "PARAMETER") {
-				continue
-			}
-			key = strings.ToLower(fields[1])
-			val = fields[2]
-		} else {
-			if len(fields) < 2 {
-				continue
-			}
-			key = strings.ToLower(fields[0])
-			val = fields[1]
+		key, val, ok := parseParameterEntry(trimmed, requireKeyword)
+		if !ok {
+			continue
 		}
-
-		if key == "repetition_penalty" {
-			if _, exists := result["repeat_penalty"]; exists {
-				continue
-			}
-			key = "repeat_penalty"
-		}
-		result[key] = strings.Trim(val, `"'`)
+		storeParameter(result, key, val)
 	}
 	return result
+}
+
+func updateTripleQuoteState(trimmed string, inTripleQuote *bool) bool {
+	if strings.Count(trimmed, `"""`)%2 == 1 {
+		*inTripleQuote = !*inTripleQuote
+		return true
+	}
+	return *inTripleQuote
+}
+
+func parseParameterEntry(trimmed string, requireKeyword bool) (string, string, bool) {
+	fields := strings.Fields(trimmed)
+	if requireKeyword {
+		if len(fields) < 3 || !strings.EqualFold(fields[0], "PARAMETER") {
+			return "", "", false
+		}
+		return strings.ToLower(fields[1]), fields[2], true
+	}
+	if len(fields) < 2 {
+		return "", "", false
+	}
+	return strings.ToLower(fields[0]), fields[1], true
+}
+
+func storeParameter(result map[string]string, key, val string) {
+	if key == "repetition_penalty" {
+		if _, exists := result[paramRepeatPenalty]; exists {
+			return
+		}
+		key = paramRepeatPenalty
+	}
+	result[key] = strings.Trim(val, `"'`)
 }
 
 func firstPositiveInt(rawValues ...string) int {

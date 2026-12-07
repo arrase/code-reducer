@@ -165,54 +165,49 @@ func ExtractModulePurpose(llmBody string) string {
 		section = llmBody
 	}
 
-	lines := strings.Split(strings.ReplaceAll(section, "\r\n", "\n"), "\n")
 	var para []string
-	var inFence bool
-	var fenceChar byte
-	var fenceCount int
-
-	for _, raw := range lines {
-		if !inFence {
-			if ch, count, _, ok := tools.ParseFenceOpen(raw); ok {
-				inFence, fenceChar, fenceCount = true, ch, count
-				continue
-			}
-		} else {
-			if tools.IsFenceClose(raw, fenceChar, fenceCount) {
-				inFence = false
-			}
+	var fence fenceState
+	for _, raw := range splitLinesLF(section) {
+		if fence.step(raw) {
 			continue
 		}
-
-		trimmed := strings.TrimSpace(raw)
-		if trimmed == "" {
-			if len(para) > 0 {
-				break
-			}
-			continue
-		}
-		if _, _, ok := tools.ParseATXHeading(trimmed); ok {
-			if len(para) > 0 {
-				break
-			}
-			continue
-		}
-		if strings.HasPrefix(trimmed, ">") || strings.HasPrefix(trimmed, "|") {
-			continue
-		}
-
-		cleaned := strings.TrimSpace(strings.TrimLeft(trimmed, "-* "))
-		if cleaned != "" {
-			para = append(para, cleaned)
-		}
-		if strings.HasPrefix(trimmed, "- ") || strings.HasPrefix(trimmed, "* ") {
+		var stop bool
+		if para, stop = appendPurposeLine(para, strings.TrimSpace(raw)); stop {
 			break
 		}
 	}
 
-	text := strings.Join(para, " ")
-	text = strings.Join(strings.Fields(text), " ")
+	text := strings.Join(strings.Fields(strings.Join(para, " ")), " ")
 	return tools.TruncateRunes(text, maxPurposeRunes)
+}
+
+func appendPurposeLine(para []string, trimmed string) ([]string, bool) {
+	if isPurposeBreakLine(trimmed) {
+		return para, len(para) > 0
+	}
+	if isPurposeSkipLine(trimmed) {
+		return para, false
+	}
+	if cleaned := strings.TrimSpace(strings.TrimLeft(trimmed, "-* ")); cleaned != "" {
+		para = append(para, cleaned)
+	}
+	return para, isBulletLine(trimmed)
+}
+
+func isPurposeBreakLine(trimmed string) bool {
+	if trimmed == "" {
+		return true
+	}
+	_, _, ok := tools.ParseATXHeading(trimmed)
+	return ok
+}
+
+func isPurposeSkipLine(trimmed string) bool {
+	return strings.HasPrefix(trimmed, ">") || strings.HasPrefix(trimmed, "|")
+}
+
+func isBulletLine(trimmed string) bool {
+	return strings.HasPrefix(trimmed, "- ") || strings.HasPrefix(trimmed, "* ")
 }
 
 // ExtractModuleCapsule builds a bounded module summary for Stage 3 GlobalProjectContext
@@ -244,13 +239,7 @@ func buildModuleCapsule(mod *analyze.Module, llmBody string, maxRunes, maxInvari
 		fmt.Fprintf(&b, "Purpose: %s\n", purpose)
 	}
 
-	if roles := extractBulletLines(extractH2Section(llmBody, "component roles"), maxCapsuleRoles); len(roles) > 0 {
-		b.WriteString("Component Roles:\n")
-		for _, r := range roles {
-			b.WriteString(r)
-			b.WriteByte('\n')
-		}
-	}
+	writeCapsuleBulletSection(&b, "Component Roles", llmBody, "component roles", maxCapsuleRoles)
 
 	if len(mod.PublicSymbols) > 0 {
 		limit := min(len(mod.PublicSymbols), maxCapsuleSymbols)
@@ -261,23 +250,23 @@ func buildModuleCapsule(mod *analyze.Module, llmBody string, maxRunes, maxInvari
 		fmt.Fprintf(&b, "Key Symbols: %s\n", strings.Join(syms, "; "))
 	}
 
-	if flows := extractBulletLines(extractH2Section(llmBody, "key flows & interactions"), 4); len(flows) > 0 {
-		b.WriteString("Key Flows:\n")
-		for _, fl := range flows {
-			b.WriteString(fl)
-			b.WriteByte('\n')
-		}
-	}
-
-	if notes := extractBulletLines(extractH2Section(llmBody, "design decisions, invariants & gotchas"), maxInvariants); len(notes) > 0 {
-		b.WriteString("Invariants:\n")
-		for _, n := range notes {
-			b.WriteString(n)
-			b.WriteByte('\n')
-		}
-	}
+	writeCapsuleBulletSection(&b, "Key Flows", llmBody, "key flows & interactions", 4)
+	writeCapsuleBulletSection(&b, "Invariants", llmBody, "design decisions, invariants & gotchas", maxInvariants)
 
 	return tools.TruncateRunes(strings.TrimSpace(b.String()), maxRunes)
+}
+
+func writeCapsuleBulletSection(b *strings.Builder, label, llmBody, heading string, limit int) {
+	lines := extractBulletLines(extractH2Section(llmBody, heading), limit)
+	if len(lines) == 0 {
+		return
+	}
+	b.WriteString(label)
+	b.WriteString(":\n")
+	for _, line := range lines {
+		b.WriteString(line)
+		b.WriteByte('\n')
+	}
 }
 
 // SyncAgentsMD idempotently writes or updates <repoRoot>/AGENTS.md with links to the generated docs.
@@ -410,117 +399,127 @@ func inlineCode(s string) string {
 	return delim + s + delim
 }
 
+type fenceState struct {
+	active bool
+	char   byte
+	count  int
+}
+
+func (f *fenceState) step(line string) bool {
+	if !f.active {
+		if ch, count, _, ok := tools.ParseFenceOpen(line); ok {
+			f.active, f.char, f.count = true, ch, count
+			return true
+		}
+		return false
+	}
+	if tools.IsFenceClose(line, f.char, f.count) {
+		f.active = false
+	}
+	return true
+}
+
+func splitLinesLF(s string) []string {
+	return strings.Split(strings.ReplaceAll(s, "\r\n", "\n"), "\n")
+}
+
+type bodyCleaner struct {
+	dropSet         map[string]bool
+	fence           fenceState
+	out             []string
+	skippingSection bool
+	seenContent     bool
+}
+
 func cleanLLMBody(raw string, dropSections ...string) string {
 	dropSet := make(map[string]bool, len(dropSections))
 	for _, s := range dropSections {
 		dropSet[strings.ToLower(strings.TrimSpace(s))] = true
 	}
 
-	lines := strings.Split(strings.ReplaceAll(raw, "\r\n", "\n"), "\n")
-	var out []string
-	var inFence bool
-	var fenceChar byte
-	var fenceCount int
-	skippingSection := false
-	seenContent := false
+	c := bodyCleaner{dropSet: dropSet}
+	for _, line := range splitLinesLF(raw) {
+		c.processLine(line)
+	}
+	return collapseBlankLines(strings.TrimSpace(strings.Join(c.out, "\n")))
+}
 
-	for _, line := range lines {
-		if !inFence {
-			if ch, count, _, ok := tools.ParseFenceOpen(line); ok {
-				inFence, fenceChar, fenceCount = true, ch, count
-				if !skippingSection {
-					out = append(out, line)
-					seenContent = true
-				}
-				continue
-			}
-		} else {
-			if tools.IsFenceClose(line, fenceChar, fenceCount) {
-				inFence = false
-			}
-			if !skippingSection {
-				out = append(out, line)
-			}
-			continue
+func (c *bodyCleaner) processLine(line string) {
+	if c.fence.step(line) {
+		if !c.skippingSection {
+			c.out = append(c.out, line)
+			c.seenContent = true
 		}
-
-		trimmed := strings.TrimSpace(line)
-		if !seenContent {
-			if trimmed == "" {
-				continue
-			}
-			if level, _, ok := tools.ParseATXHeading(line); ok && level == 1 {
-				continue
-			}
-			if strings.HasPrefix(trimmed, "> **Module:**") || strings.HasPrefix(trimmed, "> **Depends On:**") {
-				continue
-			}
-		}
-
-		if level, title, ok := tools.ParseATXHeading(line); ok {
-			if level <= 2 {
-				if level == 2 && dropSet[strings.ToLower(strings.TrimSpace(title))] {
-					skippingSection = true
-					continue
-				}
-				skippingSection = false
-			}
-		}
-
-		if skippingSection {
-			continue
-		}
-		out = append(out, line)
-		if trimmed != "" {
-			seenContent = true
-		}
+		return
 	}
 
-	return collapseBlankLines(strings.TrimSpace(strings.Join(out, "\n")))
+	trimmed := strings.TrimSpace(line)
+	if !c.seenContent && isLeadingBoilerplate(line, trimmed) {
+		return
+	}
+	if c.updateSkipSection(line) || c.skippingSection {
+		return
+	}
+
+	c.out = append(c.out, line)
+	if trimmed != "" {
+		c.seenContent = true
+	}
+}
+
+func (c *bodyCleaner) updateSkipSection(line string) bool {
+	level, title, ok := tools.ParseATXHeading(line)
+	if !ok || level > 2 {
+		return false
+	}
+	if level == 2 && c.dropSet[strings.ToLower(strings.TrimSpace(title))] {
+		c.skippingSection = true
+		return true
+	}
+	c.skippingSection = false
+	return false
+}
+
+func isLeadingBoilerplate(line, trimmed string) bool {
+	if trimmed == "" {
+		return true
+	}
+	if level, _, ok := tools.ParseATXHeading(line); ok && level == 1 {
+		return true
+	}
+	return strings.HasPrefix(trimmed, "> **Module:**") || strings.HasPrefix(trimmed, "> **Depends On:**")
 }
 
 func extractH2Section(markdown, targetTitleLower string) string {
-	lines := strings.Split(strings.ReplaceAll(markdown, "\r\n", "\n"), "\n")
 	var out []string
-	var inFence bool
-	var fenceChar byte
-	var fenceCount int
+	var fence fenceState
 	capturing := false
 
-	for _, line := range lines {
-		if !inFence {
-			if ch, count, _, ok := tools.ParseFenceOpen(line); ok {
-				inFence, fenceChar, fenceCount = true, ch, count
-				if capturing {
-					out = append(out, line)
-				}
-				continue
-			}
-		} else {
-			if tools.IsFenceClose(line, fenceChar, fenceCount) {
-				inFence = false
-			}
-			if capturing {
-				out = append(out, line)
-			}
-			continue
-		}
-
-		if level, title, ok := tools.ParseATXHeading(line); ok && level <= 2 {
+	for _, line := range splitLinesLF(markdown) {
+		isBoundary, isTarget := checkH2Boundary(&fence, line, targetTitleLower)
+		if isBoundary {
 			if capturing {
 				break
 			}
-			if level == 2 && strings.ToLower(strings.TrimSpace(title)) == targetTitleLower {
-				capturing = true
-			}
+			capturing = isTarget
 			continue
 		}
-
 		if capturing {
 			out = append(out, line)
 		}
 	}
 	return strings.TrimSpace(strings.Join(out, "\n"))
+}
+
+func checkH2Boundary(fence *fenceState, line, targetTitleLower string) (isBoundary, isTarget bool) {
+	if fence.step(line) {
+		return false, false
+	}
+	level, title, ok := tools.ParseATXHeading(line)
+	if !ok || level > 2 {
+		return false, false
+	}
+	return true, level == 2 && strings.ToLower(strings.TrimSpace(title)) == targetTitleLower
 }
 
 func extractBulletLines(section string, limit int) []string {
@@ -530,7 +529,7 @@ func extractBulletLines(section string, limit int) []string {
 	var out []string
 	for line := range strings.SplitSeq(section, "\n") {
 		trimmed := strings.TrimSpace(line)
-		if strings.HasPrefix(trimmed, "- ") || strings.HasPrefix(trimmed, "* ") {
+		if isBulletLine(trimmed) {
 			out = append(out, trimmed)
 			if len(out) >= limit {
 				break

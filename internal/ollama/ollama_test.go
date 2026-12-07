@@ -16,45 +16,50 @@ import (
 func floatPtr(v float64) *float64 { return &v }
 func intPtr(v int) *int           { return &v }
 
-func TestThinkValueJSON(t *testing.T) {
-	type wrapper struct {
-		Think *ThinkValue `json:"think,omitempty"`
+type thinkJSONWrapper struct {
+	Think *ThinkValue `json:"think,omitempty"`
+}
+
+func assertThinkValueRoundtrip(t *testing.T, in thinkJSONWrapper, want string) {
+	t.Helper()
+	data, err := json.Marshal(in)
+	if err != nil {
+		t.Fatalf("marshal error: %v", err)
+	}
+	if string(data) != want {
+		t.Fatalf("got %s, want %s", data, want)
 	}
 
+	var decoded thinkJSONWrapper
+	if err := json.Unmarshal(data, &decoded); err != nil {
+		t.Fatalf("unmarshal error: %v", err)
+	}
+	if decoded.Think.String() != in.Think.String() {
+		t.Fatalf("roundtrip mismatch: got %q, want %q", decoded.Think.String(), in.Think.String())
+	}
+}
+
+func TestThinkValueJSON(t *testing.T) {
 	tests := []struct {
 		name string
-		in   wrapper
+		in   thinkJSONWrapper
 		want string
 	}{
-		{name: "nil omitted", in: wrapper{}, want: `{}`},
-		{name: "false preserved", in: wrapper{Think: ThinkBool(false)}, want: `{"think":false}`},
-		{name: "true preserved", in: wrapper{Think: ThinkBool(true)}, want: `{"think":true}`},
-		{name: "level string", in: wrapper{Think: ThinkLevel("low")}, want: `{"think":"low"}`},
+		{name: "nil omitted", in: thinkJSONWrapper{}, want: `{}`},
+		{name: "false preserved", in: thinkJSONWrapper{Think: ThinkBool(false)}, want: `{"think":false}`},
+		{name: "true preserved", in: thinkJSONWrapper{Think: ThinkBool(true)}, want: `{"think":true}`},
+		{name: "level string", in: thinkJSONWrapper{Think: ThinkLevel("low")}, want: `{"think":"low"}`},
 	}
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			data, err := json.Marshal(tc.in)
-			if err != nil {
-				t.Fatalf("marshal error: %v", err)
-			}
-			if string(data) != tc.want {
-				t.Fatalf("got %s, want %s", data, tc.want)
-			}
-
-			var decoded wrapper
-			if err := json.Unmarshal(data, &decoded); err != nil {
-				t.Fatalf("unmarshal error: %v", err)
-			}
-			if decoded.Think.String() != tc.in.Think.String() {
-				t.Fatalf("roundtrip mismatch: got %q, want %q", decoded.Think.String(), tc.in.Think.String())
-			}
+			assertThinkValueRoundtrip(t, tc.in, tc.want)
 		})
 	}
 }
 
-func TestInspectQwen4ProfileAndThinkResolution(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+func newQwen4ShowServer() *httptest.Server {
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/api/show" || r.Method != http.MethodPost {
 			http.Error(w, "unexpected path", http.StatusNotFound)
 			return
@@ -71,15 +76,10 @@ func TestInspectQwen4ProfileAndThinkResolution(t *testing.T) {
 			"details": {"family": "qwen4exp", "parameter_size": "56.4B", "quantization_level": "Q4_K_M", "runner": "llamacpp"}
 		}`))
 	}))
-	defer srv.Close()
+}
 
-	profile, err := Inspect(context.Background(), srv.URL, "qwen4:35b-a3b", "auto", SamplingParams{
-		Temperature: floatPtr(0.6),
-	})
-	if err != nil {
-		t.Fatalf("Inspect failed: %v", err)
-	}
-
+func assertQwen4AutoProfile(t *testing.T, profile *ModelProfile) {
+	t.Helper()
 	if profile.MaxContext != 1048576 {
 		t.Fatalf("MaxContext = %d, want 1048576", profile.MaxContext)
 	}
@@ -103,7 +103,10 @@ func TestInspectQwen4ProfileAndThinkResolution(t *testing.T) {
 	if !strings.Contains(summary, "temperature=0.6(config)") || !strings.Contains(summary, "top_p=0.95(parameters)") {
 		t.Errorf("summary missing expected param sources: %s", summary)
 	}
+}
 
+func assertQwen4ThinkResolution(t *testing.T, profile *ModelProfile) {
+	t.Helper()
 	thinkTests := []struct {
 		effort   string
 		wantStr  string
@@ -127,7 +130,10 @@ func TestInspectQwen4ProfileAndThinkResolution(t *testing.T) {
 			t.Errorf("ResolveThink(%q) warn=%q, wantWarn=%v", tc.effort, warn, tc.wantWarn)
 		}
 	}
+}
 
+func assertQwen4ContextAndReserve(t *testing.T, baseURL string, profile *ModelProfile) {
+	t.Helper()
 	if got := profile.OutputReserve(ThinkBool(false)); got != 4096 {
 		t.Errorf("OutputReserve(false) = %d, want 4096", got)
 	}
@@ -136,7 +142,7 @@ func TestInspectQwen4ProfileAndThinkResolution(t *testing.T) {
 	}
 
 	// Test "max" emits high-context warning.
-	maxProfile, err := Inspect(context.Background(), srv.URL, "qwen4:35b-a3b", "max", SamplingParams{})
+	maxProfile, err := Inspect(context.Background(), baseURL, "qwen4:35b-a3b", "max", SamplingParams{})
 	if err != nil {
 		t.Fatalf("Inspect(max) failed: %v", err)
 	}
@@ -145,13 +151,29 @@ func TestInspectQwen4ProfileAndThinkResolution(t *testing.T) {
 	}
 
 	// Test clamping explicit num_ctx above MaxContext.
-	clamped, err := Inspect(context.Background(), srv.URL, "qwen4:35b-a3b", "2000000", SamplingParams{})
+	clamped, err := Inspect(context.Background(), baseURL, "qwen4:35b-a3b", "2000000", SamplingParams{})
 	if err != nil {
 		t.Fatalf("Inspect(clamp) failed: %v", err)
 	}
 	if clamped.NumCtx != 1048576 || len(clamped.Warnings) == 0 {
 		t.Fatalf("expected clamped NumCtx=1048576 with warning, got %d warnings=%v", clamped.NumCtx, clamped.Warnings)
 	}
+}
+
+func TestInspectQwen4ProfileAndThinkResolution(t *testing.T) {
+	srv := newQwen4ShowServer()
+	defer srv.Close()
+
+	profile, err := Inspect(context.Background(), srv.URL, "qwen4:35b-a3b", "auto", SamplingParams{
+		Temperature: floatPtr(0.6),
+	})
+	if err != nil {
+		t.Fatalf("Inspect failed: %v", err)
+	}
+
+	assertQwen4AutoProfile(t, profile)
+	assertQwen4ThinkResolution(t, profile)
+	assertQwen4ContextAndReserve(t, srv.URL, profile)
 }
 
 func TestInspectGemma4BooleanThinkingAndModelfileFallback(t *testing.T) {
@@ -297,9 +319,76 @@ func TestListModels(t *testing.T) {
 	}
 }
 
-func TestClientChatStreamingLeakStripAndReloadTracking(t *testing.T) {
+func validateStreamingChatCall1(req map[string]any) string {
+	v, exists := req["think"]
+	if !exists || v != false {
+		return fmt.Sprintf("expected think=false, got %v (exists=%v)", v, exists)
+	}
+	opts, _ := req["options"].(map[string]any)
+	if minP, ok := opts["min_p"]; !ok || minP != float64(0) {
+		return fmt.Sprintf("expected options.min_p=0, got %v (ok=%v)", minP, ok)
+	}
+	if _, ok := opts["top_p"]; ok {
+		return "expected nil top_p to be omitted"
+	}
+	return ""
+}
+
+func validateStreamingChatCall3(req map[string]any) string {
+	if _, exists := req["think"]; exists {
+		return "expected nil think to be omitted"
+	}
+	if req["format"] == nil {
+		return "expected format schema to be sent"
+	}
+	opts, _ := req["options"].(map[string]any)
+	if opts["num_predict"] != float64(128) {
+		return fmt.Sprintf("expected num_predict=128, got %v", opts["num_predict"])
+	}
+	return ""
+}
+
+func validateStreamingChatRequest(n int32, req map[string]any) string {
+	if req["stream"] != true {
+		return "expected stream=true"
+	}
+	if req["keep_alive"] != "15m" {
+		return "unexpected keep_alive"
+	}
+	// Verify think:false and explicit zero sampling params are preserved on call 1,
+	// and nil think is omitted on call 3.
+	switch n {
+	case 1:
+		return validateStreamingChatCall1(req)
+	case 3:
+		return validateStreamingChatCall3(req)
+	default:
+		return ""
+	}
+}
+
+func writeStreamingChatResponse(w http.ResponseWriter, n int32) {
+	flusher := w.(http.Flusher)
+	switch n {
+	case 1:
+		// Initial load > 500ms should NOT count as a reload (call 1).
+		_, _ = fmt.Fprintln(w, `{"message":{"role":"assistant","content":"","thinking":"step 1 "},"done":false}`)
+		flusher.Flush()
+		_, _ = fmt.Fprintln(w, `{"message":{"role":"assistant","content":"Hello "},"done":false}`)
+		flusher.Flush()
+		_, _ = fmt.Fprintln(w, `{"message":{"role":"assistant","content":"world","thinking":"step 2"},"done":true,"done_reason":"stop","load_duration":1200000000,"prompt_eval_count":100,"prompt_eval_duration":50000000,"eval_count":20,"eval_duration":500000000}`)
+	case 2:
+		// Call 2 with leaked <think> tags AND reload (> 500ms).
+		_, _ = fmt.Fprintln(w, `{"message":{"role":"assistant","content":"<think>hidden thought</think>\nFinal answer"},"done":true,"done_reason":"stop","load_duration":800000000,"prompt_eval_count":50,"prompt_eval_duration":20000000,"eval_count":10,"eval_duration":250000000}`)
+	case 3:
+		// Call 3 with fast load (no reload), nil think, and JSON format.
+		_, _ = fmt.Fprintln(w, `{"message":{"role":"assistant","content":"{\"ok\":true}"},"done":true,"done_reason":"stop","load_duration":1000000,"prompt_eval_count":25,"prompt_eval_duration":10000000,"eval_count":5,"eval_duration":250000000}`)
+	}
+}
+
+func newStreamingChatTestServer() *httptest.Server {
 	var callNum atomic.Int32
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/api/chat" {
 			http.Error(w, "bad path", http.StatusNotFound)
 			return
@@ -309,66 +398,28 @@ func TestClientChatStreamingLeakStripAndReloadTracking(t *testing.T) {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
-		if req["stream"] != true {
-			http.Error(w, "expected stream=true", http.StatusBadRequest)
-			return
-		}
-		if req["keep_alive"] != "15m" {
-			http.Error(w, "unexpected keep_alive", http.StatusBadRequest)
-			return
-		}
-		// Verify think:false and explicit zero sampling params are preserved on call 1,
-		// and nil think is omitted on call 3.
 		n := callNum.Add(1)
-		switch n {
-		case 1:
-			v, exists := req["think"]
-			if !exists || v != false {
-				http.Error(w, fmt.Sprintf("expected think=false, got %v (exists=%v)", v, exists), http.StatusBadRequest)
-				return
-			}
-			opts, _ := req["options"].(map[string]any)
-			if minP, ok := opts["min_p"]; !ok || minP != float64(0) {
-				http.Error(w, fmt.Sprintf("expected options.min_p=0, got %v (ok=%v)", minP, ok), http.StatusBadRequest)
-				return
-			}
-			if _, ok := opts["top_p"]; ok {
-				http.Error(w, "expected nil top_p to be omitted", http.StatusBadRequest)
-				return
-			}
-		case 3:
-			if _, exists := req["think"]; exists {
-				http.Error(w, "expected nil think to be omitted", http.StatusBadRequest)
-				return
-			}
-			if req["format"] == nil {
-				http.Error(w, "expected format schema to be sent", http.StatusBadRequest)
-				return
-			}
-			opts, _ := req["options"].(map[string]any)
-			if opts["num_predict"] != float64(128) {
-				http.Error(w, fmt.Sprintf("expected num_predict=128, got %v", opts["num_predict"]), http.StatusBadRequest)
-				return
-			}
+		if errMsg := validateStreamingChatRequest(n, req); errMsg != "" {
+			http.Error(w, errMsg, http.StatusBadRequest)
+			return
 		}
-
-		flusher := w.(http.Flusher)
-		switch n {
-		case 1:
-			// Initial load > 500ms should NOT count as a reload (call 1).
-			_, _ = fmt.Fprintln(w, `{"message":{"role":"assistant","content":"","thinking":"step 1 "},"done":false}`)
-			flusher.Flush()
-			_, _ = fmt.Fprintln(w, `{"message":{"role":"assistant","content":"Hello "},"done":false}`)
-			flusher.Flush()
-			_, _ = fmt.Fprintln(w, `{"message":{"role":"assistant","content":"world","thinking":"step 2"},"done":true,"done_reason":"stop","load_duration":1200000000,"prompt_eval_count":100,"prompt_eval_duration":50000000,"eval_count":20,"eval_duration":500000000}`)
-		case 2:
-			// Call 2 with leaked <think> tags AND reload (> 500ms).
-			_, _ = fmt.Fprintln(w, `{"message":{"role":"assistant","content":"<think>hidden thought</think>\nFinal answer"},"done":true,"done_reason":"stop","load_duration":800000000,"prompt_eval_count":50,"prompt_eval_duration":20000000,"eval_count":10,"eval_duration":250000000}`)
-		case 3:
-			// Call 3 with fast load (no reload), nil think, and JSON format.
-			_, _ = fmt.Fprintln(w, `{"message":{"role":"assistant","content":"{\"ok\":true}"},"done":true,"done_reason":"stop","load_duration":1000000,"prompt_eval_count":25,"prompt_eval_duration":10000000,"eval_count":5,"eval_duration":250000000}`)
-		}
+		writeStreamingChatResponse(w, n)
 	}))
+}
+
+func assertChatCall(t *testing.T, client *Client, label string, req ChatRequest, wantContent, wantThinking string) {
+	t.Helper()
+	res, err := client.Chat(context.Background(), req)
+	if err != nil {
+		t.Fatalf("%s failed: %v", label, err)
+	}
+	if res.Content != wantContent || res.Thinking != wantThinking {
+		t.Fatalf("%s unexpected output: content=%q thinking=%q", label, res.Content, res.Thinking)
+	}
+}
+
+func TestClientChatStreamingLeakStripAndReloadTracking(t *testing.T) {
+	srv := newStreamingChatTestServer()
 	defer srv.Close()
 
 	profile := &ModelProfile{
@@ -382,41 +433,23 @@ func TestClientChatStreamingLeakStripAndReloadTracking(t *testing.T) {
 	}
 	client := NewClient(srv.URL, profile, "15m")
 
-	res1, err := client.Chat(context.Background(), ChatRequest{
+	assertChatCall(t, client, "call 1", ChatRequest{
 		System: "sys",
 		User:   "hello",
 		Think:  ThinkBool(false),
-	})
-	if err != nil {
-		t.Fatalf("call 1 failed: %v", err)
-	}
-	if res1.Content != "Hello world" || res1.Thinking != "step 1 step 2" {
-		t.Fatalf("call 1 unexpected output: content=%q thinking=%q", res1.Content, res1.Thinking)
-	}
+	}, "Hello world", "step 1 step 2")
 
-	res2, err := client.Chat(context.Background(), ChatRequest{
+	assertChatCall(t, client, "call 2", ChatRequest{
 		System: "sys",
 		User:   "second",
 		Think:  ThinkLevel("low"),
-	})
-	if err != nil {
-		t.Fatalf("call 2 failed: %v", err)
-	}
-	if res2.Content != "Final answer" || res2.Thinking != "hidden thought" {
-		t.Fatalf("call 2 unexpected output: content=%q thinking=%q", res2.Content, res2.Thinking)
-	}
+	}, "Final answer", "hidden thought")
 
-	res3, err := client.Chat(context.Background(), ChatRequest{
+	assertChatCall(t, client, "call 3", ChatRequest{
 		User:       "json please",
 		NumPredict: 128,
 		Format:     json.RawMessage(`{"type":"object"}`),
-	})
-	if err != nil {
-		t.Fatalf("call 3 failed: %v", err)
-	}
-	if res3.Content != `{"ok":true}` {
-		t.Fatalf("call 3 unexpected output: %q", res3.Content)
-	}
+	}, `{"ok":true}`, "")
 
 	stats := client.Stats()
 	if stats.Calls != 3 || stats.PromptTokens != 175 || stats.EvalTokens != 35 || stats.ModelReloads != 1 {

@@ -182,10 +182,10 @@ Alpha token appears here as well.
 	}
 }
 
-func TestReadWikiSection(t *testing.T) {
-	repoRoot := t.TempDir()
-
-	archContent := "# System Architecture\n\n## System Overview\n\nOverview details.\n"
+func setupReadSectionRepo(t *testing.T) (repoRoot, archContent string) {
+	t.Helper()
+	repoRoot = t.TempDir()
+	archContent = "# System Architecture\n\n## System Overview\n\nOverview details.\n"
 	writeTestDoc(t, repoRoot, "wiki/architecture.md", archContent)
 
 	modContent := `# Module: internal/pipeline
@@ -215,67 +215,62 @@ First details section.
 Second duplicate details section.
 `
 	writeTestDoc(t, repoRoot, "wiki/modules/internal/pipeline.md", modContent)
+	return repoRoot, archContent
+}
 
-	t.Run("read full page with and without docsDir prefix", func(t *testing.T) {
-		got, err := ReadWikiSection(repoRoot, "wiki", "architecture.md")
+func TestReadWikiSection_FullPageAndAnchors(t *testing.T) {
+	repoRoot, archContent := setupReadSectionRepo(t)
+
+	for _, target := range []string{"architecture.md", "wiki/architecture.md"} {
+		got, err := ReadWikiSection(repoRoot, "wiki", target)
 		if err != nil || got != archContent {
-			t.Errorf("unexpected full page read: err=%v got=%q", err, got)
+			t.Errorf("full page read %q: err=%v got=%q", target, err, got)
 		}
-		got, err = ReadWikiSection(repoRoot, "wiki", "wiki/architecture.md")
-		if err != nil || got != archContent {
-			t.Errorf("unexpected full page read with prefix: err=%v got=%q", err, got)
-		}
-	})
+	}
 
-	t.Run("read specific H2 section including nested H3 and fenced code", func(t *testing.T) {
-		got, err := ReadWikiSection(repoRoot, "wiki", "modules/internal/pipeline.md#public-api")
-		if err != nil {
-			t.Fatalf("unexpected error: %v", err)
-		}
-		if !strings.HasPrefix(got, "## Public API") || !strings.Contains(got, "func Run() {}") {
-			t.Errorf("unexpected section content: %q", got)
-		}
-		if strings.Contains(got, "First details section") {
-			t.Errorf("section should stop before next H2: %q", got)
-		}
-	})
+	pubAPI, err := ReadWikiSection(repoRoot, "wiki", "modules/internal/pipeline.md#public-api")
+	if err != nil {
+		t.Fatalf("read #public-api failed: %v", err)
+	}
+	if !strings.HasPrefix(pubAPI, "## Public API") || !strings.Contains(pubAPI, "func Run() {}") {
+		t.Errorf("unexpected section content: %q", pubAPI)
+	}
+	if strings.Contains(pubAPI, "First details section") {
+		t.Errorf("section should stop before next H2: %q", pubAPI)
+	}
 
-	t.Run("read duplicate heading anchors", func(t *testing.T) {
-		first, err := ReadWikiSection(repoRoot, "wiki", "modules/internal/pipeline.md#details")
-		if err != nil || !strings.Contains(first, "First details section.") || strings.Contains(first, "Second duplicate") {
-			t.Errorf("unexpected #details: err=%v got=%q", err, first)
-		}
-		second, err := ReadWikiSection(repoRoot, "wiki", "modules/internal/pipeline.md#details-1")
-		if err != nil || !strings.Contains(second, "Second duplicate details section.") || strings.Contains(second, "First details") {
-			t.Errorf("unexpected #details-1: err=%v got=%q", err, second)
-		}
-	})
+	first, err := ReadWikiSection(repoRoot, "wiki", "modules/internal/pipeline.md#details")
+	if err != nil || !strings.Contains(first, "First details section.") || strings.Contains(first, "Second duplicate") {
+		t.Errorf("unexpected #details: err=%v got=%q", err, first)
+	}
+	second, err := ReadWikiSection(repoRoot, "wiki", "modules/internal/pipeline.md#details-1")
+	if err != nil || !strings.Contains(second, "Second duplicate details section.") || strings.Contains(second, "First details") {
+		t.Errorf("unexpected #details-1: err=%v got=%q", err, second)
+	}
+}
 
-	t.Run("error on missing anchor lists available anchors", func(t *testing.T) {
-		_, err := ReadWikiSection(repoRoot, "wiki", "modules/internal/pipeline.md#non-existent")
-		if err == nil || !strings.Contains(err.Error(), "public-api") || !strings.Contains(err.Error(), "details-1") {
-			t.Errorf("expected available anchors in error, got: %v", err)
-		}
-	})
+func TestReadWikiSection_ErrorsAndSecurity(t *testing.T) {
+	repoRoot, _ := setupReadSectionRepo(t)
 
-	t.Run("error on path traversal", func(t *testing.T) {
-		writeTestDoc(t, repoRoot, "secret.md", "# Secret\n")
-		for _, bad := range []string{"../../etc/passwd", "../secret.md", "/etc/passwd"} {
-			if _, err := ReadWikiSection(repoRoot, "wiki", bad); !errors.Is(err, security.ErrPathTraversal) {
-				t.Errorf("expected ErrPathTraversal for %q, got %v", bad, err)
-			}
-		}
-	})
+	_, err := ReadWikiSection(repoRoot, "wiki", "modules/internal/pipeline.md#non-existent")
+	if err == nil || !strings.Contains(err.Error(), "public-api") || !strings.Contains(err.Error(), "details-1") {
+		t.Errorf("expected available anchors in error, got: %v", err)
+	}
 
-	t.Run("reject hidden and non-markdown files", func(t *testing.T) {
-		writeTestDoc(t, repoRoot, "wiki/.hidden/secret.md", "# Hidden\n")
-		writeTestDoc(t, repoRoot, "wiki/notes.txt", "plain text")
-		for _, bad := range []string{".hidden/secret.md", "notes.txt"} {
-			if _, err := ReadWikiSection(repoRoot, "wiki", bad); err == nil {
-				t.Errorf("expected error for %q", bad)
-			}
+	writeTestDoc(t, repoRoot, "secret.md", "# Secret\n")
+	for _, bad := range []string{"../../etc/passwd", "../secret.md", "/etc/passwd"} {
+		if _, err := ReadWikiSection(repoRoot, "wiki", bad); !errors.Is(err, security.ErrPathTraversal) {
+			t.Errorf("expected ErrPathTraversal for %q, got %v", bad, err)
 		}
-	})
+	}
+
+	writeTestDoc(t, repoRoot, "wiki/.hidden/secret.md", "# Hidden\n")
+	writeTestDoc(t, repoRoot, "wiki/notes.txt", "plain text")
+	for _, bad := range []string{".hidden/secret.md", "notes.txt"} {
+		if _, err := ReadWikiSection(repoRoot, "wiki", bad); err == nil {
+			t.Errorf("expected error for %q", bad)
+		}
+	}
 }
 
 func TestSearchWiki_AcronymCamelCaseAndH3Fallback(t *testing.T) {

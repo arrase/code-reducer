@@ -49,76 +49,98 @@ func extractGenericFile(fi *FileInfo) {
 func extractPython(fi *FileInfo) {
 	imports := make(map[string]bool)
 	for idx, line := range strings.Split(fi.Content, "\n") {
-		lineNum := idx + 1
-		if m := rePyFromImport.FindStringSubmatch(line); m != nil {
-			imports[m[1]] = true
-		} else if m := rePyImport.FindStringSubmatch(line); m != nil {
-			for _, part := range strings.Split(m[1], ",") {
-				mod := strings.Fields(strings.TrimSpace(part))
-				if len(mod) > 0 {
-					imports[mod[0]] = true
-				}
-			}
-		}
-
-		if m := rePyClass.FindStringSubmatch(line); m != nil {
-			fi.Symbols = append(fi.Symbols, Symbol{
-				Name:      m[1],
-				Kind:      "class",
-				Signature: fmt.Sprintf("class %s%s", m[1], m[2]),
-				File:      fi.BaseName,
-				Line:      lineNum,
-			})
-		} else if m := rePyDef.FindStringSubmatch(line); m != nil {
-			fi.Symbols = append(fi.Symbols, Symbol{
-				Name:      m[1],
-				Kind:      "func",
-				Signature: fmt.Sprintf("def %s(%s)", m[1], collapseSpaces(m[2])),
-				File:      fi.BaseName,
-				Line:      lineNum,
-			})
+		extractPythonImports(line, imports)
+		if sym, ok := extractPythonSymbol(fi.BaseName, line, idx+1); ok {
+			fi.Symbols = append(fi.Symbols, sym)
 		}
 	}
 	fi.Imports = sortedKeys(imports)
 }
 
+func extractPythonImports(line string, imports map[string]bool) {
+	if m := rePyFromImport.FindStringSubmatch(line); m != nil {
+		imports[m[1]] = true
+		return
+	}
+	if m := rePyImport.FindStringSubmatch(line); m != nil {
+		for _, part := range strings.Split(m[1], ",") {
+			mod := strings.Fields(strings.TrimSpace(part))
+			if len(mod) > 0 {
+				imports[mod[0]] = true
+			}
+		}
+	}
+}
+
+func extractPythonSymbol(baseName, line string, lineNum int) (Symbol, bool) {
+	if m := rePyClass.FindStringSubmatch(line); m != nil {
+		return Symbol{
+			Name:      m[1],
+			Kind:      "class",
+			Signature: fmt.Sprintf("class %s%s", m[1], m[2]),
+			File:      baseName,
+			Line:      lineNum,
+		}, true
+	}
+	if m := rePyDef.FindStringSubmatch(line); m != nil {
+		return Symbol{
+			Name:      m[1],
+			Kind:      "func",
+			Signature: fmt.Sprintf("def %s(%s)", m[1], collapseSpaces(m[2])),
+			File:      baseName,
+			Line:      lineNum,
+		}, true
+	}
+	return Symbol{}, false
+}
+
 func extractJSTS(fi *FileInfo) {
 	imports := make(map[string]bool)
 	for idx, line := range strings.Split(fi.Content, "\n") {
-		lineNum := idx + 1
-		if m := reJSImportFrom.FindStringSubmatch(line); m != nil {
-			imports[m[1]] = true
-		}
-		if m := reJSImportBare.FindStringSubmatch(line); m != nil {
-			imports[m[1]] = true
-		}
-		if m := reJSRequire.FindStringSubmatch(line); m != nil {
-			imports[m[1]] = true
-		}
-
-		if m := reJSExportFunc.FindStringSubmatch(line); m != nil {
-			fi.Symbols = append(fi.Symbols, Symbol{
-				Name:      m[1],
-				Kind:      "func",
-				Signature: fmt.Sprintf("export function %s(%s)", m[1], collapseSpaces(m[2])),
-				File:      fi.BaseName,
-				Line:      lineNum,
-			})
-		} else if m := reJSExportDecl.FindStringSubmatch(line); m != nil {
-			kind := m[1]
-			if kind == "let" || kind == "var" {
-				kind = "var"
-			}
-			fi.Symbols = append(fi.Symbols, Symbol{
-				Name:      m[2],
-				Kind:      kind,
-				Signature: fmt.Sprintf("export %s %s", m[1], m[2]),
-				File:      fi.BaseName,
-				Line:      lineNum,
-			})
+		extractJSTSImports(line, imports)
+		if sym, ok := extractJSTSSymbol(fi.BaseName, line, idx+1); ok {
+			fi.Symbols = append(fi.Symbols, sym)
 		}
 	}
 	fi.Imports = sortedKeys(imports)
+}
+
+func extractJSTSImports(line string, imports map[string]bool) {
+	if m := reJSImportFrom.FindStringSubmatch(line); m != nil {
+		imports[m[1]] = true
+	}
+	if m := reJSImportBare.FindStringSubmatch(line); m != nil {
+		imports[m[1]] = true
+	}
+	if m := reJSRequire.FindStringSubmatch(line); m != nil {
+		imports[m[1]] = true
+	}
+}
+
+func extractJSTSSymbol(baseName, line string, lineNum int) (Symbol, bool) {
+	if m := reJSExportFunc.FindStringSubmatch(line); m != nil {
+		return Symbol{
+			Name:      m[1],
+			Kind:      "func",
+			Signature: fmt.Sprintf("export function %s(%s)", m[1], collapseSpaces(m[2])),
+			File:      baseName,
+			Line:      lineNum,
+		}, true
+	}
+	if m := reJSExportDecl.FindStringSubmatch(line); m != nil {
+		kind := m[1]
+		if kind == "let" || kind == "var" {
+			kind = "var"
+		}
+		return Symbol{
+			Name:      m[2],
+			Kind:      kind,
+			Signature: fmt.Sprintf("export %s %s", m[1], m[2]),
+			File:      baseName,
+			Line:      lineNum,
+		}, true
+	}
+	return Symbol{}, false
 }
 
 func extractRust(fi *FileInfo) {
@@ -156,39 +178,49 @@ func extractTerraform(fi *FileInfo) {
 	imports := make(map[string]bool)
 	inModuleBlock := false
 	for idx, line := range strings.Split(fi.Content, "\n") {
-		lineNum := idx + 1
-		trimmed := strings.TrimSpace(line)
-		if inModuleBlock {
-			if m := reTFSource.FindStringSubmatch(line); m != nil {
-				imports[m[1]] = true
-			}
-			if trimmed == "}" {
-				inModuleBlock = false
-			}
-		}
-
-		if m := reTFResource.FindStringSubmatch(line); m != nil {
-			fi.Symbols = append(fi.Symbols, Symbol{
-				Name:      m[2] + "." + m[3],
-				Kind:      m[1],
-				Signature: fmt.Sprintf(`%s "%s" "%s"`, m[1], m[2], m[3]),
-				File:      fi.BaseName,
-				Line:      lineNum,
-			})
-		} else if m := reTFNamed.FindStringSubmatch(line); m != nil {
-			if m[1] == "module" {
+		updateTerraformModuleBlock(line, &inModuleBlock, imports)
+		if sym, ok := extractTerraformSymbol(fi.BaseName, line, idx+1); ok {
+			if sym.Kind == "module" {
 				inModuleBlock = true
 			}
-			fi.Symbols = append(fi.Symbols, Symbol{
-				Name:      m[2],
-				Kind:      m[1],
-				Signature: fmt.Sprintf(`%s "%s"`, m[1], m[2]),
-				File:      fi.BaseName,
-				Line:      lineNum,
-			})
+			fi.Symbols = append(fi.Symbols, sym)
 		}
 	}
 	fi.Imports = sortedKeys(imports)
+}
+
+func updateTerraformModuleBlock(line string, inModuleBlock *bool, imports map[string]bool) {
+	if !*inModuleBlock {
+		return
+	}
+	if m := reTFSource.FindStringSubmatch(line); m != nil {
+		imports[m[1]] = true
+	}
+	if strings.TrimSpace(line) == "}" {
+		*inModuleBlock = false
+	}
+}
+
+func extractTerraformSymbol(baseName, line string, lineNum int) (Symbol, bool) {
+	if m := reTFResource.FindStringSubmatch(line); m != nil {
+		return Symbol{
+			Name:      m[2] + "." + m[3],
+			Kind:      m[1],
+			Signature: fmt.Sprintf(`%s "%s" "%s"`, m[1], m[2], m[3]),
+			File:      baseName,
+			Line:      lineNum,
+		}, true
+	}
+	if m := reTFNamed.FindStringSubmatch(line); m != nil {
+		return Symbol{
+			Name:      m[2],
+			Kind:      m[1],
+			Signature: fmt.Sprintf(`%s "%s"`, m[1], m[2]),
+			File:      baseName,
+			Line:      lineNum,
+		}, true
+	}
+	return Symbol{}, false
 }
 
 func sortedKeys(m map[string]bool) []string {
