@@ -2,27 +2,35 @@ package cmd
 
 import (
 	"bufio"
+	"context"
+	"errors"
 	"fmt"
+	"io"
 	"os"
+	"os/signal"
 	"strconv"
 	"strings"
+	"syscall"
 
 	"github.com/spf13/cobra"
 
 	"github.com/arrase/code-reducer/internal/config"
+	"github.com/arrase/code-reducer/internal/ollama"
 )
 
 var setupCmd = &cobra.Command{
 	Use:   "setup",
-	Short: "Configure the application",
-	Long:  `Run the interactive configuration setup to generate the .code-reducer.yaml file.`,
-	RunE: func(_ *cobra.Command, _ []string) error {
+	Short: "Interactively configure .code-reducer.yaml",
+	Long:  `List local Ollama models, inspect the selected model's capabilities and context window, and save a minimal .code-reducer.yaml.`,
+	RunE: func(cmd *cobra.Command, _ []string) error {
 		repoRoot, err := os.Getwd()
 		if err != nil {
-			return fmt.Errorf("failed to get current working directory: %w", err)
+			return fmt.Errorf("get working directory: %w", err)
 		}
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer stop()
 
-		return RunSetupFlow(repoRoot)
+		return RunSetupFlow(ctx, repoRoot, cmd.InOrStdin(), cmd.OutOrStdout())
 	},
 }
 
@@ -30,121 +38,200 @@ func init() {
 	RootCmd.AddCommand(setupCmd)
 }
 
-func loadInitialSetupConfig(repoRoot string) *config.Config {
-	cfg, err := config.LoadConfig(repoRoot)
-	if err != nil {
-		cfg = &config.Config{}
-	}
-	config.ApplyDefaults(cfg)
-	return cfg
-}
-
-func promptContextSize(reader *bufio.Reader, defaultVal int) (int, error) {
-	ctxInputStr, err := promptString(reader, "Enter Ollama Context Size", strconv.Itoa(defaultVal))
-	if err != nil {
-		return 0, fmt.Errorf("error reading context size: %w", err)
-	}
-	if n, err := strconv.Atoi(ctxInputStr); err == nil && n > 0 {
-		return n, nil
-	}
-	return defaultVal, nil
-}
-
-func promptIgnores(reader *bufio.Reader, defaultIgnores []string) ([]string, error) {
-	ignores, err := promptStringList(reader, "Enter directories, files, or patterns to ignore (comma-separated)", defaultIgnores)
-	if err != nil {
-		return nil, fmt.Errorf("error reading ignores: %w", err)
-	}
-	return ignores, nil
-}
-
-// RunSetupFlow guides the user through setting up the configuration file.
-func RunSetupFlow(repoRoot string) error {
-	return runSetupFlowWithReader(bufio.NewReader(os.Stdin), repoRoot)
-}
-
-func runSetupFlowWithReader(reader *bufio.Reader, repoRoot string) error {
-	fmt.Println("Welcome to Code-Reducer CLI Setup")
-	fmt.Println("---------------------------------")
+// RunSetupFlow runs the interactive configuration wizard and saves a minimal .code-reducer.yaml.
+func RunSetupFlow(ctx context.Context, repoRoot string, in io.Reader, out io.Writer) error {
+	reader := bufio.NewReader(in)
+	fmt.Fprintln(out, "Code-Reducer Setup")
+	fmt.Fprintln(out, "------------------")
 
 	current := loadInitialSetupConfig(repoRoot)
 
-	modelInput, err := promptString(reader, "Enter LLM Model ID", current.ModelID)
+	ollamaURL, err := promptString(reader, out, "Ollama URL", current.OllamaURL)
 	if err != nil {
-		return fmt.Errorf("error reading model ID: %w", err)
+		return fmt.Errorf("read Ollama URL: %w", err)
 	}
-	urlInput, err := promptString(reader, "Enter Ollama Base URL", current.OllamaBaseURL)
-	if err != nil {
-		return fmt.Errorf("error reading base URL: %w", err)
+	if !strings.Contains(ollamaURL, "://") {
+		ollamaURL = "http://" + ollamaURL
 	}
 
-	numCtx, err := promptContextSize(reader, current.OllamaNumCtx)
+	models, listErr := ollama.ListModels(ctx, ollamaURL)
+	if listErr != nil {
+		fmt.Fprintf(out, "Note: could not list models from %s (%v)\n", ollamaURL, listErr)
+	} else if len(models) > 0 {
+		fmt.Fprintln(out, "Available Ollama models:")
+		for i, m := range models {
+			meta := formatModelDetails(m)
+			fmt.Fprintf(out, "  [%d] %s%s\n", i+1, m.Name, meta)
+		}
+	}
+
+	defaultModel := current.Model
+	if defaultModel == "" && len(models) > 0 {
+		defaultModel = models[0].Name
+	}
+
+	modelPrompt := "Model name"
+	if len(models) > 0 {
+		modelPrompt = "Model name or number"
+	}
+	modelInput, err := promptString(reader, out, modelPrompt, defaultModel)
 	if err != nil {
-		return err
+		return fmt.Errorf("read model name: %w", err)
+	}
+	chosenModel := resolveModelChoice(modelInput, models)
+	if chosenModel == "" {
+		return fmt.Errorf("model name cannot be empty")
 	}
 
-	ignores, err := promptIgnores(reader, current.Ignore)
+	if profile, inspectErr := ollama.Inspect(ctx, ollamaURL, chosenModel, "auto", current.Sampling); inspectErr != nil {
+		fmt.Fprintf(out, "Note: could not inspect %q (%v)\n", chosenModel, inspectErr)
+	} else {
+		fmt.Fprintf(out, "Profile: %s\n", profile.Summary())
+		if profile.Thinking != nil {
+			vals := make([]string, len(profile.Thinking.Values))
+			for i := range profile.Thinking.Values {
+				vals[i] = profile.Thinking.Values[i].String()
+			}
+			fmt.Fprintf(out, "Thinking: values=[%s] default=%s\n", strings.Join(vals, ", "), profile.Thinking.Default.String())
+		}
+	}
+
+	numCtx, err := promptString(reader, out, "Context window (auto, max, or integer)", current.NumCtx)
 	if err != nil {
-		return err
+		return fmt.Errorf("read num_ctx: %w", err)
 	}
-
-	docsDirInput, err := promptString(reader, "Enter documentation directory", current.DocsDir)
+	reasoningEffort, err := promptString(reader, out, "Synthesis reasoning effort (off, low, medium, high, default)", current.ReasoningEffort)
 	if err != nil {
-		return fmt.Errorf("error reading docs dir: %w", err)
+		return fmt.Errorf("read reasoning_effort: %w", err)
 	}
-
-	languageInput, err := promptString(reader, "Enter Output Language (leave empty for default English)", current.Language)
+	extractEffort, err := promptString(reader, out, "Extraction reasoning effort (off, low, default)", current.ExtractReasoningEffort)
 	if err != nil {
-		return fmt.Errorf("error reading language: %w", err)
+		return fmt.Errorf("read extract_reasoning_effort: %w", err)
+	}
+	docsDir, err := promptString(reader, out, "Documentation directory", current.DocsDir)
+	if err != nil {
+		return fmt.Errorf("read docs_dir: %w", err)
+	}
+	language, err := promptString(reader, out, "Documentation language", current.Language)
+	if err != nil {
+		return fmt.Errorf("read language: %w", err)
+	}
+	ignores, err := promptStringList(reader, out, "Extra ignore patterns (comma-separated, 'clear' to empty)", current.Ignore)
+	if err != nil {
+		return fmt.Errorf("read ignore patterns: %w", err)
 	}
 
-	current.ModelID = modelInput
-	current.OllamaBaseURL = urlInput
-	current.OllamaNumCtx = numCtx
-	current.DocsDir = docsDirInput
-	current.Language = languageInput
-	current.Ignore = ignores
-
-	if err := config.SaveConfig(repoRoot, current); err != nil {
-		return fmt.Errorf("error saving configuration: %w", err)
+	saveCfg := config.Config{
+		Model:                  chosenModel,
+		NumCtx:                 numCtx,
+		ReasoningEffort:        reasoningEffort,
+		ExtractReasoningEffort: extractEffort,
+		DocsDir:                docsDir,
+		Language:               language,
+		Ignore:                 ignores,
+		Sampling:               current.Sampling,
+		ExtraInstructions:      current.ExtraInstructions,
+		Prompts:                current.Prompts,
 	}
-	fmt.Printf("Configuration successfully saved to local %s file.\n", config.ConfigFileName)
+	if ollamaURL != config.DefaultOllamaURL {
+		saveCfg.OllamaURL = ollamaURL
+	}
+	if current.KeepAlive != "" && current.KeepAlive != config.DefaultKeepAlive {
+		saveCfg.KeepAlive = current.KeepAlive
+	}
+
+	if err := config.Save(repoRoot, saveCfg); err != nil {
+		return fmt.Errorf("save %s: %w", config.ConfigFileName, err)
+	}
+	fmt.Fprintf(out, "Saved minimal configuration to %s\n", config.ConfigFileName)
 	return nil
 }
 
-func promptStringList(reader *bufio.Reader, promptMsg string, existingList []string) ([]string, error) {
-	input, err := promptString(reader, promptMsg, strings.Join(existingList, ", "))
+func loadInitialSetupConfig(repoRoot string) config.Config {
+	cfg, err := config.Resolve(repoRoot, cliFlags(""))
+	if err != nil {
+		return config.Default()
+	}
+	return cfg
+}
+
+func resolveModelChoice(input string, models []ollama.ModelSummary) string {
+	trimmed := strings.TrimSpace(input)
+	if idx, err := strconv.Atoi(trimmed); err == nil && idx >= 1 && idx <= len(models) {
+		return models[idx-1].Name
+	}
+	return trimmed
+}
+
+func formatModelDetails(m ollama.ModelSummary) string {
+	var parts []string
+	if m.Details.ParameterSize != "" {
+		parts = append(parts, m.Details.ParameterSize)
+	}
+	if m.Details.QuantizationLevel != "" {
+		parts = append(parts, m.Details.QuantizationLevel)
+	}
+	if m.Size > 0 {
+		parts = append(parts, formatBytes(m.Size))
+	}
+	if len(parts) == 0 {
+		return ""
+	}
+	return " (" + strings.Join(parts, ", ") + ")"
+}
+
+func promptString(reader *bufio.Reader, out io.Writer, promptMsg, defaultVal string) (string, error) {
+	if defaultVal == "" {
+		fmt.Fprintf(out, "%s: ", promptMsg)
+	} else {
+		fmt.Fprintf(out, "%s [%s]: ", promptMsg, defaultVal)
+	}
+	line, err := reader.ReadString('\n')
+	if err != nil && !errors.Is(err, io.EOF) {
+		return "", err
+	}
+	if errors.Is(err, io.EOF) && line == "" {
+		return defaultVal, nil
+	}
+	trimmed := strings.TrimSpace(line)
+	if trimmed == "" {
+		return defaultVal, nil
+	}
+	return trimmed, nil
+}
+
+func promptStringList(reader *bufio.Reader, out io.Writer, promptMsg string, existing []string) ([]string, error) {
+	raw, err := promptString(reader, out, promptMsg, strings.Join(existing, ", "))
 	if err != nil {
 		return nil, err
 	}
-
-	lowerInput := strings.ToLower(input)
-	if input == "" || lowerInput == "clear" || lowerInput == "none" {
-		return []string{}, nil
+	lower := strings.ToLower(strings.TrimSpace(raw))
+	if lower == "" || lower == "clear" || lower == "none" {
+		return nil, nil
 	}
-
-	var result []string
-	for _, part := range strings.Split(input, ",") {
+	var outList []string
+	for part := range strings.SplitSeq(raw, ",") {
 		if trimmed := strings.TrimSpace(part); trimmed != "" {
-			result = append(result, trimmed)
+			outList = append(outList, trimmed)
 		}
 	}
-	return result, nil
+	return outList, nil
 }
 
-func promptString(reader *bufio.Reader, promptMsg, existingVal string) (string, error) {
-	if existingVal == "" {
-		fmt.Printf("%s: ", promptMsg)
-	} else {
-		fmt.Printf("%s [%s]: ", promptMsg, existingVal)
+func formatBytes(n int64) string {
+	const (
+		kb = 1024
+		mb = 1024 * kb
+		gb = 1024 * mb
+	)
+	switch {
+	case n >= gb:
+		return fmt.Sprintf("%.1f GB", float64(n)/float64(gb))
+	case n >= mb:
+		return fmt.Sprintf("%.1f MB", float64(n)/float64(mb))
+	case n >= kb:
+		return fmt.Sprintf("%.1f KB", float64(n)/float64(kb))
+	default:
+		return fmt.Sprintf("%d B", n)
 	}
-	input, err := reader.ReadString('\n')
-	if err != nil {
-		return "", err
-	}
-	input = strings.TrimSpace(input)
-	if input == "" {
-		return existingVal, nil
-	}
-	return input, nil
 }

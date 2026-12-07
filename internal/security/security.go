@@ -10,8 +10,10 @@ import (
 )
 
 const (
-	LockFileName    = ".code-reducer.lock"
-	defaultFilePerm = 0644
+	StateDirName = ".code-reducer"
+	LockFileName = "lock"
+	stateDirPerm = 0755
+	lockFilePerm = 0600
 )
 
 var (
@@ -101,15 +103,19 @@ func (l *SimpleLock) Unlock() error {
 	return err
 }
 
-// AcquireLock acquires a simple file lock in the repoRoot.
-// It uses O_EXCL to ensure atomicity.
+// AcquireLock acquires a file lock at <repoRoot>/.code-reducer/lock.
+// It creates the state directory if needed and uses O_EXCL for atomic creation.
 func AcquireLock(repoRoot string) (*SimpleLock, error) {
-	lockPath, err := SafeResolve(repoRoot, LockFileName)
+	lockPath, err := SafeResolve(repoRoot, filepath.Join(StateDirName, LockFileName))
 	if err != nil {
 		return nil, err
 	}
 
-	f, err := os.OpenFile(lockPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, defaultFilePerm)
+	if err := os.MkdirAll(filepath.Dir(lockPath), stateDirPerm); err != nil {
+		return nil, fmt.Errorf("failed to create lock directory: %w", err)
+	}
+
+	f, err := os.OpenFile(lockPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, lockFilePerm)
 	if err != nil {
 		if os.IsExist(err) {
 			return nil, fmt.Errorf("%w: %s. If you are sure no other code-reducer process is running, delete this stale lockfile manually", ErrLockHeld, lockPath)

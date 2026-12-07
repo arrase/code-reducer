@@ -1,63 +1,77 @@
 package config
 
 import (
+	"bytes"
 	"fmt"
 	"os"
 	"path/filepath"
-	"strings"
 
 	"gopkg.in/yaml.v3"
-
-	"github.com/arrase/code-reducer/internal/tools"
 )
 
-// getConfigPath returns the absolute path to the configuration file.
-func getConfigPath(cwd string) string {
-	return filepath.Join(cwd, ConfigFileName)
+const configFilePerm = 0600
+
+func Path(repoRoot string) string {
+	return filepath.Join(repoRoot, ConfigFileName)
 }
 
-// ConfigExists checks if .code-reducer.yaml exists in the specified directory.
-func ConfigExists(cwd string) bool {
-	_, err := os.Stat(getConfigPath(cwd))
+func Exists(repoRoot string) bool {
+	_, err := os.Stat(Path(repoRoot))
 	return err == nil
 }
 
-// LoadConfig reads and parses .code-reducer.yaml from the specified directory.
-func LoadConfig(cwd string) (*Config, error) {
-	data, err := os.ReadFile(getConfigPath(cwd))
+func Load(repoRoot string) (Config, error) {
+	data, err := os.ReadFile(Path(repoRoot))
 	if err != nil {
-		return nil, err
+		return Config{}, err
 	}
+
 	var cfg Config
 	if err := yaml.Unmarshal(data, &cfg); err != nil {
-		return nil, fmt.Errorf("failed to parse yaml config: %w", err)
+		return Config{}, fmt.Errorf("parse %s: %w", ConfigFileName, err)
 	}
-	return &cfg, nil
+	return cfg, nil
 }
 
-func formatYAML(data []byte) string {
-	yamlStr := string(data)
-	for _, key := range []string{
-		"system_prompt:",
-		"module_synthesis_prompt:",
-		"architecture_prompt:",
-		"quickstart_prompt:",
-		"file_fact_consolidation_prompt:",
-		"extraction_steps:",
-		"ignore:",
-	} {
-		yamlStr = strings.ReplaceAll(yamlStr, "\n"+key, "\n\n"+key)
+func Save(repoRoot string, cfg Config) error {
+	var buf bytes.Buffer
+	enc := yaml.NewEncoder(&buf)
+	enc.SetIndent(2)
+	if err := enc.Encode(cfg); err != nil {
+		return fmt.Errorf("marshal %s: %w", ConfigFileName, err)
 	}
-	return yamlStr
+	if err := enc.Close(); err != nil {
+		return fmt.Errorf("finalize %s: %w", ConfigFileName, err)
+	}
+
+	return writeFileAtomic(Path(repoRoot), buf.Bytes())
 }
 
-// SaveConfig writes the configuration to .code-reducer.yaml in the specified directory.
-func SaveConfig(cwd string, cfg *Config) error {
-	data, err := yaml.Marshal(cfg)
+func writeFileAtomic(target string, data []byte) error {
+	dir := filepath.Dir(target)
+	tmp, err := os.CreateTemp(dir, ".code-reducer.yaml.*.tmp")
 	if err != nil {
-		return fmt.Errorf("failed to marshal yaml: %w", err)
+		return fmt.Errorf("create temp config file: %w", err)
 	}
+	tmpPath := tmp.Name()
 
-	yamlStr := formatYAML(data)
-	return tools.WriteFileAtomic(getConfigPath(cwd), []byte(yamlStr), configFilePerm)
+	if err := tmp.Chmod(configFilePerm); err != nil {
+		tmp.Close()
+		os.Remove(tmpPath)
+		return fmt.Errorf("chmod temp config file: %w", err)
+	}
+	if _, err := tmp.Write(data); err != nil {
+		tmp.Close()
+		os.Remove(tmpPath)
+		return fmt.Errorf("write temp config file: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		os.Remove(tmpPath)
+		return fmt.Errorf("close temp config file: %w", err)
+	}
+	if err := os.Rename(tmpPath, target); err != nil {
+		os.Remove(tmpPath)
+		return fmt.Errorf("rename config file: %w", err)
+	}
+	return nil
 }

@@ -1,196 +1,38 @@
 # Security Sandbox & Concurrency Controls
 
-Code-Reducer is designed to operate safely inside enterprise environments, multi-user systems, and automated CI/CD pipelines.
-
-The internal `security` and `tools` packages enforce strict filesystem boundaries, serialize process execution, and neutralize symlink hijacking and Time-of-Check to Time-of-Use (TOCTOU) vulnerability vectors.
+The `internal/security` and `internal/tools` packages enforce filesystem containment, cross-process locking, and atomic writes across all documentation generation and query operations.
 
 ---
 
-## 🛡️ Path Traversal Guard (`security.SafeResolve`)
+## Path Traversal Guard (`security.SafeResolve`)
 
-Every filesystem interaction targeting workspace resources must resolve through `security.SafeResolve`. This prevents malicious paths, broken symlinks, or relative traversal attempts (e.g. `../../etc/passwd`) from accessing files outside the repository root.
+Every repository file read, write, deletion, and wiki query resolves through `security.SafeResolve(repoRoot, inputPath)`:
 
-```
-Input Virtual Path: "cmd/../../etc/passwd"
-                        |
-                        v
-    +---------------------------------------+
-    | 1. Resolve Absolute Repo Root Path    |
-    |    filepath.Abs & EvalSymlinks        |
-    +---------------------------------------+
-                        |
-                        v
-    +---------------------------------------+
-    | 2. Bottom-Up Ancestor Traversal Loop  |
-    |    Find closest existing directory    |
-    +---------------------------------------+
-                        |
-                        v
-    +---------------------------------------+
-    | 3. Evaluate Symlinks on Ancestor      |
-    |    EvalSymlinks(currentAncestor)      |
-    +---------------------------------------+
-                        |
-                        v
-    +---------------------------------------+
-    | 4. Reconstruct & Rel Path Verification|
-    |    filepath.Rel(resolvedRoot, path)   |
-    +---------------------------------------+
-                        |
-            +-----------+-----------+
-            |                       |
-      Path Escapes            Path Internal
-            |                       |
-            v                       v
-     [Return Error]         [Return Safe Path]
-    ErrPathTraversal
-```
+1. Resolves `repoRoot` with `filepath.Abs` and `filepath.EvalSymlinks`.
+2. Walks upward from the cleaned target path to find the closest physically existing ancestor (`os.Lstat`).
+3. Evaluates symlinks on that existing ancestor (`filepath.EvalSymlinks`) and reconstructs the non-existent suffix.
+4. Verifies `filepath.Rel(resolvedRoot, resolvedPath)` does not escape via `..`, returning `security.ErrPathTraversal` otherwise.
 
-### Bottom-Up Symlink Evaluation Algorithm
-To defend against symlinks that point outside the repository root—even when target files or subdirectories do not yet exist on disk—`SafeResolve` evaluates symlinks bottom-up across physically existing ancestor directories:
-
-```go
-func SafeResolve(repoRoot, inputPath string) (string, error) {
-    absRoot, err := filepath.Abs(repoRoot)
-    if err != nil {
-        return "", fmt.Errorf("failed to get absolute root path: %w", err)
-    }
-    resolvedRoot, err := filepath.EvalSymlinks(absRoot)
-    if err != nil {
-        return "", fmt.Errorf("failed to resolve symlinks for root path: %w", err)
-    }
-
-    target := filepath.Clean(filepath.Join(resolvedRoot, inputPath))
-    current := target
-    var nonExistentSuffix []string
-
-    // Find the closest physically existing ancestor
-    for {
-        _, err := os.Lstat(current)
-        if err == nil {
-            break
-        }
-        if !os.IsNotExist(err) {
-            return "", fmt.Errorf("failed to stat path component: %w", err)
-        }
-        parent := filepath.Dir(current)
-        if parent == current {
-            break
-        }
-        nonExistentSuffix = append([]string{filepath.Base(current)}, nonExistentSuffix...)
-        current = parent
-    }
-
-    // Evaluate symlinks on the existing ancestor path
-    resolvedAncestor, err := filepath.EvalSymlinks(current)
-    if err != nil {
-        return "", fmt.Errorf("failed to resolve symlinks for ancestor path: %w", err)
-    }
-
-    // Rebuild the resolved full path
-    parts := append([]string{resolvedAncestor}, nonExistentSuffix...)
-    resolvedPath := filepath.Join(parts...)
-
-    // Verify that resolvedPath is inside resolvedRoot
-    rel, err := filepath.Rel(resolvedRoot, resolvedPath)
-    if err != nil || rel == ".." || strings.HasPrefix(rel, fmt.Sprintf("..%c", filepath.Separator)) {
-        return "", fmt.Errorf("%w: %q", ErrPathTraversal, inputPath)
-    }
-
-    return resolvedPath, nil
-}
-```
+In addition, `search.ReadWikiSection` rejects hidden dot-prefixed files/directories and non-`.md` files inside `<docs_dir>`.
 
 ---
 
-## 🔒 Atomic Process Locking (`security.AcquireLock`)
+## Atomic Process Locking (`security.AcquireLock`)
 
-To prevent race conditions, corrupted metadata caches, or duplicate LLM inference calls when multiple commands run concurrently, Code-Reducer acquires an exclusive process lockfile (`.code-reducer.lock`) during initialization.
+To prevent concurrent `generate` runs from racing on docs or cache updates, `pipeline.Run` acquires an exclusive lock at `<repoRoot>/.code-reducer/lock`:
 
-```go
-func AcquireLock(repoRoot string) (*SimpleLock, error) {
-    lockPath, err := SafeResolve(repoRoot, LockFileName)
-    if err != nil {
-        return nil, err
-    }
-
-    f, err := os.OpenFile(lockPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, defaultFilePerm)
-    if err != nil {
-        if os.IsExist(err) {
-            return nil, fmt.Errorf("%w: %s. If you are sure no other code-reducer process is running, delete this stale lockfile manually", ErrLockHeld, lockPath)
-        }
-        return nil, fmt.Errorf("failed to acquire lock at %s: %w", lockPath, err)
-    }
-
-    if _, err := f.Write([]byte(fmt.Sprintf("%d\n", os.Getpid()))); err != nil {
-        // cleanup on error...
-    }
-
-    return &SimpleLock{lockPath: lockPath, file: f}, nil
-}
-```
-
-### Key Security Properties:
-1. **OS-Level Atomicity (`os.O_EXCL`)**: The `O_CREATE | O_EXCL` flags force atomic creation at the kernel level. If `.code-reducer.lock` already exists, execution fails fast immediately without entering a race condition.
-2. **Process ID Recording**: Records the active Process ID (PID) into `.code-reducer.lock` to simplify debugging and lock attribution.
-3. **Automatic Git Isolation (`EnsureGitignoreHasLockfile`)**: On startup, Code-Reducer inspects `.gitignore` and automatically appends `.code-reducer.lock` if missing, preventing accidental lockfile commits to Git repositories.
-4. **Thread-Safe & Idempotent Release**: `SimpleLock.Unlock()` uses a `sync.Mutex` to safely close the open file handle and remove `.code-reducer.lock` upon pipeline teardown.
+1. Resolves `<repoRoot>/.code-reducer/lock` through `SafeResolve` and creates `.code-reducer/` (`0755`) if needed.
+2. Creates the lockfile atomically with `os.O_WRONLY | os.O_CREATE | os.O_EXCL` (`0600`), failing immediately with `security.ErrLockHeld` if another process holds it.
+3. Writes the current PID to the lockfile for attribution.
+4. Calls `tools.EnsureGitignoreEntry(repoRoot, ".code-reducer/")` so state and cache files stay untracked in Git.
+5. Releases the lock via `(*SimpleLock).Unlock()`, which is mutex-guarded and idempotent.
 
 ---
 
-## ⚡ TOCTOU Symlink Hijacking & Safe File I/O
+## Atomic File I/O (`tools.WriteFileAtomic`, `cache.Store.Put`, `config.Save`)
 
-A Time-of-Check to Time-of-Use (TOCTOU) vulnerability occurs if an attacker replaces a target file path with a symlink between path validation and file writing. Code-Reducer mitigates this risk by combining `SafeResolve` with atomic temporary file writes (`WriteFileAtomic`).
+All persistent writes (generated docs, cache blobs, `.code-reducer.yaml`, `.gitignore`, `AGENTS.md`) follow the atomic temp-file replacement pattern:
 
-### Atomic Safe Writing Pattern (`WriteFileSafely`)
-
-```go
-func WriteFileAtomic(targetPath string, data []byte, perm os.FileMode) error {
-    dir := filepath.Dir(targetPath)
-    if err := os.MkdirAll(dir, defaultDirPerm); err != nil {
-        return fmt.Errorf("failed to create directory: %w", err)
-    }
-
-    // 1. Create temporary file in target directory
-    tmpFile, err := os.CreateTemp(dir, filepath.Base(targetPath)+".tmp.*")
-    if err != nil {
-        return fmt.Errorf("failed to create temp file: %w", err)
-    }
-    tmpName := tmpFile.Name()
-
-    var success bool
-    defer func() {
-        if !success {
-            tmpFile.Close()
-            os.Remove(tmpName)
-        }
-    }()
-
-    // 2. Write payload and flush buffers to disk hardware
-    if _, err := tmpFile.Write(data); err != nil {
-        return fmt.Errorf("failed to write to temp file: %w", err)
-    }
-    if err := tmpFile.Sync(); err != nil {
-        return fmt.Errorf("failed to sync temp file: %w", err)
-    }
-    if err := tmpFile.Close(); err != nil {
-        return fmt.Errorf("failed to close temp file: %w", err)
-    }
-    if err := os.Chmod(tmpName, perm); err != nil {
-        return fmt.Errorf("failed to chmod temp file: %w", err)
-    }
-
-    // 3. Atomically replace target path via OS syscall
-    if err := os.Rename(tmpName, targetPath); err != nil {
-        return fmt.Errorf("failed to rename temp file: %w", err)
-    }
-
-    success = true
-    return nil
-}
-```
-
-### Defense Guarantee
-1. **Isolated Writes**: Files are written to uniquely named hidden temporary files (`.tmp.*`).
-2. **Buffer Flush (`Sync`)**: Data is synced to storage media prior to renaming, preventing zero-byte corruption on unexpected crashes or power loss.
-3. **Atomic Rename (`os.Rename`)**: Replaces the destination file path atomically in a single OS kernel operation, eliminating partially written files and preventing symlink swaps.
+1. Create a temporary file in the target directory (`os.CreateTemp`).
+2. Set explicit permissions (`0600` for `.code-reducer.yaml` and cache blobs, `0644` for wiki Markdown / `.gitignore` / `AGENTS.md`), write payload bytes (calling `Sync()` in `tools.WriteFileAtomic`), and close the descriptor.
+3. Atomically replace the destination via `os.Rename`, cleaning up the temp file on any error path.

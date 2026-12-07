@@ -2,12 +2,10 @@ package cmd
 
 import (
 	"fmt"
-	"os"
 	"strings"
 
 	"github.com/spf13/cobra"
 
-	"github.com/arrase/code-reducer/internal/config"
 	"github.com/arrase/code-reducer/internal/search"
 )
 
@@ -22,12 +20,7 @@ var searchCmd = &cobra.Command{
 	Long:  `Search generated wiki markdown pages at section granularity and return ranked targets for 'code-reducer read'.`,
 	Args:  cobra.MinimumNArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
-		repoRoot, err := os.Getwd()
-		if err != nil {
-			return fmt.Errorf("failed to get current working directory: %w", err)
-		}
-
-		cfg, err := config.ResolveConfig(repoRoot, modelIDFlag, numCtxFlag, languageFlag)
+		repoRoot, cfg, err := resolveCurrentConfig("")
 		if err != nil {
 			return err
 		}
@@ -49,6 +42,9 @@ var searchCmd = &cobra.Command{
 			fmt.Fprintf(out, "    Heading: %s\n", r.Heading)
 			if len(r.Sources) > 0 {
 				fmt.Fprintf(out, "    Sources: %s\n", strings.Join(r.Sources, ", "))
+			}
+			if len(r.DependsOn) > 0 {
+				fmt.Fprintf(out, "    Depends On: %s\n", strings.Join(r.DependsOn, ", "))
 			}
 			if r.Snippet != "" {
 				fmt.Fprintf(out, "    Snippet: %s\n", r.Snippet)

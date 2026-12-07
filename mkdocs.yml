@@ -9,10 +9,10 @@ repo_url: https://github.com/arrase/code-reducer
 
 nav:
   - Overview: index.md
-  - Architecture & Map-Reduce Engine: architecture.md
-  - Incremental Updates & Caching: map-reduce-caching.md
+  - Architecture & Pipeline: architecture.md
+  - Merkle Cache & KV-Cache: map-reduce-caching.md
   - Security Sandbox & Concurrency: security-concurrency.md
-  - Configuration & Custom Prompts: configuration.md
+  - Configuration & Prompts: configuration.md
   - CLI Commands & Setup Wizard: cli-wizard.md
   - Performance & VRAM Usage: performance-vram.md
   - Installation & Building: installation.md

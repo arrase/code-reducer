@@ -1,58 +1,27 @@
-# Example .code-reducer.yaml for analyzing Go projects
-model_id: "ornith:9b"
-ollama_base_url: "http://localhost:11434"
-ollama_num_ctx: 8192
-docs_dir: "wiki"
+# Minimal .code-reducer.yaml example for Go repositories
+model: qwen4:35b-a3b
+ollama_url: http://localhost:11434
+num_ctx: auto
+keep_alive: 10m
+reasoning_effort: low
+extract_reasoning_effort: off
+docs_dir: wiki
+language: English
 
-# System Prompt defines the AI persona
-system_prompt: |
-  You are Code-Reducer, a technical code analyzer and documentation writer. Follow instructions strictly with maximum technical conciseness.
-  Rules:
-  1. Extract and report ONLY verifiable facts explicitly present in the provided source code.
-  2. Do NOT invent behaviors, speculate on unshown code, or guess downstream consequences.
-  3. Do NOT copy source code blocks or write conversational filler.
+ignore:
+  - examples
+  - screenshots
 
-# Prompts for synthesized output
-module_synthesis_prompt: |
-  Task: Write a technical documentation page for a code module based on the provided list of its internal components.
-  Rule 1: Group related functions and types under appropriate Markdown headings.
-  Rule 2: Explain the responsibility of the module and its internal data flow.
-  Rule 3: When the module has non-trivial internal data or control flow, include a fenced ```mermaid diagram (flowchart TD or sequenceDiagram, max 10 nodes) following strict Mermaid label safety: quote any node label containing parentheses, brackets, colons, or semicolons (e.g., A["parse(input)"]); never use lowercase 'end' as a flowchart node ID (use 'endNode' instead); do not use raw angle brackets <T> inside labels.
-  Rule 4: Keep it highly technical, concise, and free of source code blocks.
+# Optional: override Ollama /api/show auto-discovered sampling parameters
+# sampling:
+#   temperature: 0.7
+#   top_p: 0.9
 
-architecture_prompt: |
-  Task: Write the global architecture document (architecture.md) based on the module summaries.
-  Rule 1: Focus exclusively on the global architecture vision, system boundaries, end-to-end data flow, and module interactions.
-  Rule 2: Include a grounded fenced ```mermaid architecture/data-flow diagram (flowchart TD or sequenceDiagram, max 10 nodes) following strict Mermaid label safety: quote any node label containing parentheses, brackets, colons, or semicolons (e.g., A["parse(input)"]); never use lowercase 'end' as a flowchart node ID (use 'endNode' instead); do not use raw angle brackets <T> inside labels.
-  Rule 3: Keep it concise, technical, and developer-friendly.
+# Optional: append project-specific instructions to the built-in system prompt
+# extra_instructions: |
+#   Highlight concurrency invariants and public HTTP/gRPC contracts.
 
-quickstart_prompt: |
-  Task: Write the developer quickstart guide (quickstart.md) based on the module summaries.
-  Rule 1: Focus exclusively on prerequisites, build/installation steps, available CLI commands and flags, configuration (.code-reducer.yaml and environment variables), and package structure.
-  Rule 2: Include a Task Routing markdown table (| Goal / Task | Module Doc | Key Source Files |) that maps developer tasks ("I want to...") to the relative module documentation paths (modules/.../README.md) and source files provided in the project context.
-  Rule 3: Keep it concise, actionable, and strictly factual.
-
-file_fact_consolidation_prompt: |
-  Task: Consolidate and deduplicate facts extracted from different chunks of the same file into a single, concise summary.
-  Rule 1: Merge duplicate items and preserve only unique, verifiable facts.
-  Rule 2: Keep bullet points to 1 line each; do NOT copy source code blocks or add long explanations.
-  Rule 3: If all inputs are 'None', output solely 'None'.
-
-# Custom extraction steps during map phase
-extraction_steps:
-  - name: "API_SIGNATURES"
-    prompt: |
-      Task: Extract the public API surface.
-      Output: Markdown bullet list of exported/public types, functions, and methods, strictly 1 line per signature with parameters and return types. Do NOT explain internal logic or copy code blocks. If none exist, output solely 'None'.
-  - name: "BUSINESS_LOGIC"
-    prompt: |
-      Task: Extract the core purpose and domain rules.
-      Output: Maximum 5 concise bullet points describing the primary domain problem and high-level logic. Ignore syntax and boilerplate. Do NOT copy code blocks. If none exist, output solely 'None'.
-  - name: "STATE_AND_CONCURRENCY"
-    prompt: |
-      Task: Identify mutable state and thread safety.
-      Output: Concise bullet list (1 line per item) of modified package/global state, struct fields, or synchronization mechanisms (locks, mutexes, channels, atomics). Do NOT copy code blocks. If stateless, output solely 'None'.
-  - name: "ERRORS_AND_SIDE_EFFECTS"
-    prompt: |
-      Task: Analyze external I/O and error propagation.
-      Output: Concise bullet list (1 line per item) of external system interactions (filesystem, network, subprocesses, environment) and error handling patterns. Do NOT copy code blocks. If none exist, output solely 'None'.
+# Optional: override individual stage prompts (built-in prompts are used when omitted)
+# prompts:
+#   quickstart: |
+#     Focus on local development setup, go test targets, and CLI usage.

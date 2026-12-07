@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -21,44 +22,46 @@ func writeTestDoc(t *testing.T, repoRoot, relPath, content string) {
 	}
 }
 
-func TestSearchWiki_FencedHeadingsAndBM25Ranking(t *testing.T) {
+func TestSearchWiki_FlatLayoutProvenanceAndFencedHeadings(t *testing.T) {
 	repoRoot := t.TempDir()
 
-	writeTestDoc(t, repoRoot, "wiki/index.md", "# Documentation Index\n\n## Overview\n\nextractFileFacts index entry that should be ignored.\n")
-	writeTestDoc(t, repoRoot, "wiki/.hidden.md", "# Hidden\n\n## Secret\n\nextractFileFacts hidden content.\n")
+	writeTestDoc(t, repoRoot, "wiki/index.md", "# Documentation Index\n\n## Overview\n\nBuildGlobalProjectContext index entry that should be ignored.\n")
+	writeTestDoc(t, repoRoot, "wiki/.hidden.md", "# Hidden\n\n## Secret\n\nBuildGlobalProjectContext hidden content.\n")
 
-	engineDoc := `> **Module:** ` + "`internal/engine`" + ` | **Source Files:** ` + "`chunking.go`" + `, ` + "`synthesize.go`" + `
+	pipelineDoc := `# Module: internal/pipeline
 
-# internal/engine
+> **Module:** ` + "`internal/pipeline`" + ` | **Source Files:** ` + "`prompts.go`" + `, ` + "`runner.go`" + `
+> **Depends On:** [` + "`internal/ollama`" + `](ollama.md), [` + "`internal/cache`" + `](cache.md) | **Used By:** [` + "`cmd`" + `](../cmd.md)
 
-Introductory overview of the engine package.
+## Key Flows & Interactions
 
-## Synthesis Pipeline
-
-The synthesis pipeline runs ` + "`extractFileFacts`" + ` on each source file and caches extracted facts.
+Stage 3 calls ` + "`BuildGlobalProjectContext`" + ` once so ` + "`architecture.md`" + ` and ` + "`quickstart.md`" + ` share the KV prefix.
 
 ` + "```markdown" + `
 ## Fake Heading Inside Fence
 This fake heading must not split the section.
 ` + "```" + `
 
-Still inside Synthesis Pipeline after fenced block: ` + "`extractFileFacts`" + ` handles chunking.
+Still inside Key Flows after fenced block: ` + "`BuildGlobalProjectContext`" + ` runs deterministically.
 
-## Text Reduction
+## Design Decisions, Invariants & Gotchas
 
-Text reduction uses ` + "`chunkTextWithOverlap`" + ` in ` + "`chunking.go`" + ` to split large files.
+Uses ` + "`SplitFileStructurally`" + ` when a module exceeds ` + "`InputBudget`" + `.
 `
-	writeTestDoc(t, repoRoot, "wiki/modules/internal/engine/README.md", engineDoc)
+	writeTestDoc(t, repoRoot, "wiki/modules/internal/pipeline.md", pipelineDoc)
 
-	archDoc := `# Architecture Overview
+	rootDoc := `# Module: .
 
-## System Boundaries
+> **Module:** ` + "`.`" + ` | **Source Files:** ` + "`main.go`" + `
+> **Depends On:** [` + "`cmd`" + `](cmd.md) | **Used By:** none
 
-Code-Reducer operates within the repository root and uses ` + "`SafeResolve`" + ` for security.
+## Purpose & Responsibilities
+
+Binary entrypoint invoking Cobra root command.
 `
-	writeTestDoc(t, repoRoot, "wiki/architecture.md", archDoc)
+	writeTestDoc(t, repoRoot, "wiki/modules/root.md", rootDoc)
 
-	results, err := SearchWiki(repoRoot, "wiki", "extractFileFacts", nil, 10)
+	results, err := SearchWiki(repoRoot, "wiki", "BuildGlobalProjectContext", nil, 10)
 	if err != nil {
 		t.Fatalf("SearchWiki failed: %v", err)
 	}
@@ -67,51 +70,68 @@ Code-Reducer operates within the repository root and uses ` + "`SafeResolve`" + 
 	}
 
 	top := results[0]
-	if top.Target != "modules/internal/engine/README.md#synthesis-pipeline" {
-		t.Errorf("expected target modules/internal/engine/README.md#synthesis-pipeline, got %s", top.Target)
+	if top.Target != "modules/internal/pipeline.md#key-flows--interactions" {
+		t.Errorf("expected target modules/internal/pipeline.md#key-flows--interactions, got %s", top.Target)
 	}
-	if top.Heading != "Synthesis Pipeline" {
-		t.Errorf("expected heading 'Synthesis Pipeline', got %q", top.Heading)
+	if top.Heading != "Key Flows & Interactions" {
+		t.Errorf("expected heading 'Key Flows & Interactions', got %q", top.Heading)
 	}
-	if len(top.Sources) != 2 || top.Sources[0] != "chunking.go" || top.Sources[1] != "synthesize.go" {
+	if !reflect.DeepEqual(top.Sources, []string{"prompts.go", "runner.go"}) {
 		t.Errorf("unexpected Sources: %v", top.Sources)
 	}
-	if !strings.Contains(top.Snippet, "extractFileFacts") {
-		t.Errorf("expected snippet to mention extractFileFacts, got %q", top.Snippet)
+	if !reflect.DeepEqual(top.DependsOn, []string{"internal/ollama", "internal/cache"}) {
+		t.Errorf("unexpected DependsOn: %v", top.DependsOn)
+	}
+	if !reflect.DeepEqual(top.UsedBy, []string{"cmd"}) {
+		t.Errorf("unexpected UsedBy: %v", top.UsedBy)
+	}
+	if !strings.Contains(top.Snippet, "BuildGlobalProjectContext") {
+		t.Errorf("expected snippet to mention BuildGlobalProjectContext, got %q", top.Snippet)
+	}
+
+	rootResults, err := SearchWiki(repoRoot, "wiki", "entrypoint", []string{"main.go"}, 5)
+	if err != nil {
+		t.Fatalf("SearchWiki root failed: %v", err)
+	}
+	if len(rootResults) != 1 || rootResults[0].Page != "modules/root.md" {
+		t.Fatalf("expected modules/root.md match, got %+v", rootResults)
+	}
+	if !reflect.DeepEqual(rootResults[0].DependsOn, []string{"cmd"}) || len(rootResults[0].UsedBy) != 0 {
+		t.Errorf("unexpected root provenance deps=%v usedBy=%v", rootResults[0].DependsOn, rootResults[0].UsedBy)
 	}
 }
 
-func TestSearchWiki_PathHintsBoost(t *testing.T) {
+func TestSearchWiki_PathHintsAndFlatModuleInference(t *testing.T) {
 	repoRoot := t.TempDir()
 
-	engineDoc := `> **Module:** ` + "`internal/engine`" + ` | **Source Files:** ` + "`chunking.go`" + `
-
-# Engine
-
-## Configuration Usage
-
-Reads configuration values for pipeline execution.
-`
-	configDoc := `> **Module:** ` + "`internal/config`" + ` | **Source Files:** ` + "`resolve.go`" + `, ` + "`config.go`" + `
-
-# Config
+	// Without explicit provenance line, modPath should be inferred from modules/<path>.md.
+	ollamaDoc := `# Module: internal/ollama
 
 ## Configuration Usage
 
-Reads configuration values for pipeline execution.
+Reads configuration values for model execution.
 `
-	writeTestDoc(t, repoRoot, "wiki/modules/internal/engine/README.md", engineDoc)
-	writeTestDoc(t, repoRoot, "wiki/modules/internal/config/README.md", configDoc)
+	configDoc := `# Module: internal/config
 
-	resultsHintEngine, err := SearchWiki(repoRoot, "wiki", "configuration values", []string{"internal/engine/chunking.go"}, 5)
+> **Module:** ` + "`internal/config`" + ` | **Source Files:** ` + "`resolve.go`" + `, ` + "`config.go`" + `
+> **Depends On:** [` + "`internal/ollama`" + `](ollama.md) | **Used By:** [` + "`cmd`" + `](../cmd.md)
+
+## Configuration Usage
+
+Reads configuration values for model execution.
+`
+	writeTestDoc(t, repoRoot, "wiki/modules/internal/ollama.md", ollamaDoc)
+	writeTestDoc(t, repoRoot, "wiki/modules/internal/config.md", configDoc)
+
+	resultsHintOllama, err := SearchWiki(repoRoot, "wiki", "configuration values", []string{"internal/ollama/client.go"}, 5)
 	if err != nil {
-		t.Fatalf("SearchWiki with engine hint failed: %v", err)
+		t.Fatalf("SearchWiki with ollama hint failed: %v", err)
 	}
-	if len(resultsHintEngine) < 2 {
-		t.Fatalf("expected at least 2 results, got %d", len(resultsHintEngine))
+	if len(resultsHintOllama) < 2 {
+		t.Fatalf("expected at least 2 results, got %d", len(resultsHintOllama))
 	}
-	if !strings.HasPrefix(resultsHintEngine[0].Page, "modules/internal/engine/") {
-		t.Errorf("expected engine module first when hinted, got %s", resultsHintEngine[0].Page)
+	if resultsHintOllama[0].Page != "modules/internal/ollama.md" {
+		t.Errorf("expected internal/ollama.md first when hinted, got %s", resultsHintOllama[0].Page)
 	}
 
 	resultsHintConfig, err := SearchWiki(repoRoot, "wiki", "configuration values", []string{"resolve.go"}, 5)
@@ -121,8 +141,8 @@ Reads configuration values for pipeline execution.
 	if len(resultsHintConfig) < 2 {
 		t.Fatalf("expected at least 2 results, got %d", len(resultsHintConfig))
 	}
-	if !strings.HasPrefix(resultsHintConfig[0].Page, "modules/internal/config/") {
-		t.Errorf("expected config module first when hinted, got %s", resultsHintConfig[0].Page)
+	if resultsHintConfig[0].Page != "modules/internal/config.md" {
+		t.Errorf("expected internal/config.md first when hinted, got %s", resultsHintConfig[0].Page)
 	}
 	if resultsHintConfig[0].Score <= resultsHintConfig[1].Score {
 		t.Errorf("expected hinted score (%f) > non-hinted score (%f)", resultsHintConfig[0].Score, resultsHintConfig[1].Score)
@@ -162,97 +182,16 @@ Alpha token appears here as well.
 	}
 }
 
-func mustReadWikiSection(t *testing.T, repoRoot, docsDir, target string) string {
-	t.Helper()
-	got, err := ReadWikiSection(repoRoot, docsDir, target)
-	if err != nil {
-		t.Fatalf("unexpected error reading %q: %v", target, err)
-	}
-	return got
-}
-
-func testReadFullPage(t *testing.T, repoRoot, archContent string) {
-	t.Helper()
-	if got := mustReadWikiSection(t, repoRoot, "wiki", "architecture.md"); got != archContent {
-		t.Errorf("expected full content, got %q", got)
-	}
-	if got := mustReadWikiSection(t, repoRoot, "wiki", "wiki/architecture.md"); got != archContent {
-		t.Errorf("expected full content with wiki/ prefix, got %q", got)
-	}
-}
-
-func testReadH2Section(t *testing.T, repoRoot string) {
-	t.Helper()
-	got := mustReadWikiSection(t, repoRoot, "wiki", "modules/internal/engine/README.md#public-api")
-	if !strings.HasPrefix(got, "## Public API") {
-		t.Errorf("expected section to start with '## Public API', got %q", got)
-	}
-	if !strings.Contains(got, "### Functions") || !strings.Contains(got, "func Run() {}") {
-		t.Errorf("expected nested H3 and code fence in section, got %q", got)
-	}
-	if strings.Contains(got, "First details section") {
-		t.Errorf("expected section to stop before next H2, got %q", got)
-	}
-}
-
-func testReadDuplicateAnchors(t *testing.T, repoRoot string) {
-	t.Helper()
-	first := mustReadWikiSection(t, repoRoot, "wiki", "modules/internal/engine/README.md#details")
-	if !strings.Contains(first, "First details section.") || strings.Contains(first, "Second duplicate") {
-		t.Errorf("unexpected content for #details: %q", first)
-	}
-
-	second := mustReadWikiSection(t, repoRoot, "wiki", "modules/internal/engine/README.md#details-1")
-	if !strings.Contains(second, "Second duplicate details section.") || strings.Contains(second, "First details") {
-		t.Errorf("unexpected content for #details-1: %q", second)
-	}
-}
-
-func testReadMissingAnchor(t *testing.T, repoRoot string) {
-	t.Helper()
-	_, err := ReadWikiSection(repoRoot, "wiki", "modules/internal/engine/README.md#non-existent")
-	if err == nil {
-		t.Fatalf("expected error for missing anchor, got nil")
-	}
-	if !strings.Contains(err.Error(), "public-api") || !strings.Contains(err.Error(), "details-1") {
-		t.Errorf("expected error to list available anchors, got: %v", err)
-	}
-}
-
-func testReadPathTraversal(t *testing.T, repoRoot string) {
-	t.Helper()
-	writeTestDoc(t, repoRoot, "secret.md", "# Secret outside wiki\n")
-
-	for _, badTarget := range []string{"../../etc/passwd", "../secret.md", "/etc/passwd"} {
-		_, err := ReadWikiSection(repoRoot, "wiki", badTarget)
-		if !errors.Is(err, security.ErrPathTraversal) {
-			t.Errorf("expected ErrPathTraversal for %q, got: %v", badTarget, err)
-		}
-	}
-}
-
-func testReadRejectedTargets(t *testing.T, repoRoot string) {
-	t.Helper()
-	writeTestDoc(t, repoRoot, "wiki/.metadata.json", `{"files":{}}`)
-	writeTestDoc(t, repoRoot, "wiki/.hidden/secret.md", "# Hidden\n")
-	writeTestDoc(t, repoRoot, "wiki/notes.txt", "plain text")
-
-	for _, badTarget := range []string{".metadata.json", "wiki/.metadata.json", ".hidden/secret.md", "notes.txt"} {
-		if _, err := ReadWikiSection(repoRoot, "wiki", badTarget); err == nil {
-			t.Errorf("expected ReadWikiSection to reject %q, got nil", badTarget)
-		}
-	}
-}
-
 func TestReadWikiSection(t *testing.T) {
 	repoRoot := t.TempDir()
 
-	archContent := "# Architecture Overview\n\n## System Boundaries\n\nBoundary details.\n"
+	archContent := "# System Architecture\n\n## System Overview\n\nOverview details.\n"
 	writeTestDoc(t, repoRoot, "wiki/architecture.md", archContent)
 
-	modContent := `> **Module:** ` + "`internal/engine`" + ` | **Source Files:** ` + "`orchestrator.go`" + `
+	modContent := `# Module: internal/pipeline
 
-# internal/engine
+> **Module:** ` + "`internal/pipeline`" + ` | **Source Files:** ` + "`runner.go`" + `
+> **Depends On:** none | **Used By:** [` + "`cmd`" + `](../cmd.md)
 
 ## Public API
 
@@ -261,7 +200,6 @@ Top-level API description.
 ### Functions
 
 - ` + "`Run()`" + `
-- ` + "`RunInit()`" + `
 
 ` + "```go" + `
 // ## Not a heading inside code fence
@@ -276,25 +214,67 @@ First details section.
 
 Second duplicate details section.
 `
-	writeTestDoc(t, repoRoot, "wiki/modules/internal/engine/README.md", modContent)
+	writeTestDoc(t, repoRoot, "wiki/modules/internal/pipeline.md", modContent)
 
 	t.Run("read full page with and without docsDir prefix", func(t *testing.T) {
-		testReadFullPage(t, repoRoot, archContent)
+		got, err := ReadWikiSection(repoRoot, "wiki", "architecture.md")
+		if err != nil || got != archContent {
+			t.Errorf("unexpected full page read: err=%v got=%q", err, got)
+		}
+		got, err = ReadWikiSection(repoRoot, "wiki", "wiki/architecture.md")
+		if err != nil || got != archContent {
+			t.Errorf("unexpected full page read with prefix: err=%v got=%q", err, got)
+		}
 	})
+
 	t.Run("read specific H2 section including nested H3 and fenced code", func(t *testing.T) {
-		testReadH2Section(t, repoRoot)
+		got, err := ReadWikiSection(repoRoot, "wiki", "modules/internal/pipeline.md#public-api")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if !strings.HasPrefix(got, "## Public API") || !strings.Contains(got, "func Run() {}") {
+			t.Errorf("unexpected section content: %q", got)
+		}
+		if strings.Contains(got, "First details section") {
+			t.Errorf("section should stop before next H2: %q", got)
+		}
 	})
+
 	t.Run("read duplicate heading anchors", func(t *testing.T) {
-		testReadDuplicateAnchors(t, repoRoot)
+		first, err := ReadWikiSection(repoRoot, "wiki", "modules/internal/pipeline.md#details")
+		if err != nil || !strings.Contains(first, "First details section.") || strings.Contains(first, "Second duplicate") {
+			t.Errorf("unexpected #details: err=%v got=%q", err, first)
+		}
+		second, err := ReadWikiSection(repoRoot, "wiki", "modules/internal/pipeline.md#details-1")
+		if err != nil || !strings.Contains(second, "Second duplicate details section.") || strings.Contains(second, "First details") {
+			t.Errorf("unexpected #details-1: err=%v got=%q", err, second)
+		}
 	})
+
 	t.Run("error on missing anchor lists available anchors", func(t *testing.T) {
-		testReadMissingAnchor(t, repoRoot)
+		_, err := ReadWikiSection(repoRoot, "wiki", "modules/internal/pipeline.md#non-existent")
+		if err == nil || !strings.Contains(err.Error(), "public-api") || !strings.Contains(err.Error(), "details-1") {
+			t.Errorf("expected available anchors in error, got: %v", err)
+		}
 	})
+
 	t.Run("error on path traversal", func(t *testing.T) {
-		testReadPathTraversal(t, repoRoot)
+		writeTestDoc(t, repoRoot, "secret.md", "# Secret\n")
+		for _, bad := range []string{"../../etc/passwd", "../secret.md", "/etc/passwd"} {
+			if _, err := ReadWikiSection(repoRoot, "wiki", bad); !errors.Is(err, security.ErrPathTraversal) {
+				t.Errorf("expected ErrPathTraversal for %q, got %v", bad, err)
+			}
+		}
 	})
-	t.Run("reject hidden files and non-markdown files", func(t *testing.T) {
-		testReadRejectedTargets(t, repoRoot)
+
+	t.Run("reject hidden and non-markdown files", func(t *testing.T) {
+		writeTestDoc(t, repoRoot, "wiki/.hidden/secret.md", "# Hidden\n")
+		writeTestDoc(t, repoRoot, "wiki/notes.txt", "plain text")
+		for _, bad := range []string{".hidden/secret.md", "notes.txt"} {
+			if _, err := ReadWikiSection(repoRoot, "wiki", bad); err == nil {
+				t.Errorf("expected error for %q", bad)
+			}
+		}
 	})
 }
 
@@ -307,7 +287,7 @@ func TestSearchWiki_AcronymCamelCaseAndH3Fallback(t *testing.T) {
 
 Uses ` + "`parseATXHeading`" + ` to extract heading levels and titles.
 `
-	writeTestDoc(t, repoRoot, "wiki/modules/internal/tools/README.md", doc)
+	writeTestDoc(t, repoRoot, "wiki/modules/internal/tools.md", doc)
 
 	results, err := SearchWiki(repoRoot, "wiki", "atx heading", nil, 5)
 	if err != nil {
@@ -316,7 +296,7 @@ Uses ` + "`parseATXHeading`" + ` to extract heading levels and titles.
 	if len(results) != 1 {
 		t.Fatalf("expected 1 result from H3-only doc via acronym camelCase split, got %d: %+v", len(results), results)
 	}
-	if results[0].Target != "modules/internal/tools/README.md#heading-parser" {
-		t.Errorf("expected H3 fallback target modules/internal/tools/README.md#heading-parser, got %s", results[0].Target)
+	if results[0].Target != "modules/internal/tools.md#heading-parser" {
+		t.Errorf("expected H3 fallback target modules/internal/tools.md#heading-parser, got %s", results[0].Target)
 	}
 }

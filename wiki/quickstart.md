@@ -1,106 +1,55 @@
-# Quickstart Guide
+# Developer Quickstart
 
-## Prerequisites
+## Prerequisites & Stack
 
-- Go toolchain (required for building)
-- Git repository (required for `verifyGitRepo` validation)
-- Ollama runtime with model `ornith:9b` (default) or custom model via `--model-id`
-- Network access to Ollama base URL (default: `http://localhost:11434`)
+Go 1.26.11 (pinned in `go.mod`; CI resolves it with `go-version-file: "go.mod"`, so a local toolchain matching the module directive is the supported configuration). The dependency set is intentionally small: `github.com/spf13/cobra` (command tree), `github.com/mattn/go-isatty` and `golang.org/x/sys` (terminal detection), `github.com/sabhiram/go-gitignore` (`.gitignore` semantics), and `gopkg.in/yaml.v3` (the config document).
 
-## Installation & Build
+Two runtime prerequisites sit outside the Go module:
 
-```bash
-go build ./...
-```
+- A reachable Ollama server, addressed by `OllamaURL` / `--ollama-url`, defaulting to `http://localhost:11434`. The `generate` command verifies a git work tree via `tools.VerifyGitRepo`, which shells out to `git --no-pager rev-parse --is-inside-work-tree` and surfaces `git`'s captured `stderr` on failure — so `git` must be on `PATH` and the working directory must be inside a work tree.
+- A writable `.code-reducer` state directory (`security.StateDirName`) under the repository root, holding the `lock` file (`security.LockFileName`) and the cache tree `.code-reducer/cache`.
 
-Binary location: `./code-reducer` (or wherever `go build` places the executable).
+## Build, Test & Lint
 
-## CLI Commands
+Build the binary with `go build ./...`; the release workflow links a single-file binary with `go build -ldflags="-s -w" -o "dist/code-reducer" main.go` and `CGO_ENABLED=0`, which is the shape you should reproduce if you are validating a release artifact.
 
-| Command | Purpose |
-|---------|---------|
-| `init` | Initialize project documentation; scans repository and builds initial wiki markdown pages |
-| `read` | Read documentation pages or specific heading sections from the generated wiki repository |
-| `search` | Search wiki markdown pages at section granularity using BM25 ranking |
-| `setup` | Interactive CLI setup; prompts for LLM Model ID, Ollama Base URL, Context Size, Ignore patterns, Documentation directory, Output Language |
-| `update` | Incremental documentation updates; scans for files modified since the last documented commit |
+Test with `go test -v -race -coverprofile=coverage.out -covermode=atomic ./...`. The `-race` and `-covermode=atomic` combination is what CI enforces, so run it locally rather than plain `go test`.
 
-## Configuration
+Lint gates, in the order CI runs them:
 
-Configuration is resolved in priority order: **system defaults → YAML config file → environment variables → CLI flags**.
+1. `gofmt -l .` — must report nothing.
+2. `go vet ./...`
+3. `golangci-lint` with `.golangci.yml` v2 config (`errcheck`, `errorlint`, `gocritic`, `govet`, `ineffassign`, `misspell`, `revive`, `staticcheck`, `unused`, `bodyclose`). Note that `errcheck` explicitly excludes `(*os.File).Close`, `(io.Closer).Close`, `(*security.SimpleLock).Unlock`, `os.Remove`, `os.RemoveAll`, and the `fmt.Fprint*` family — do not "fix" those call sites to satisfy a stricter local config.
+4. `govulncheck ./...` (installed at `golang.org/x/vuln/cmd/govulncheck@v1.1.4`) — the dependency vulnerability gate.
 
-### Configuration File
+Workflow YAML is linted by `zizmor` in `.github/workflows/security.yml`; edits to any workflow under `.github/workflows/` must keep that job green.
 
-- **Path**: `.code-reducer.yaml` (default)
-- **Permissions**: `0600`
-- **Atomic writes**: Uses temp-file-plus-rename pattern
+## Configuration & CLI Surface
 
-### Environment Variables
+Resolution is layered once, in `internal/config`: defaults < `.code-reducer.yaml` < environment < flags. A missing `.code-reducer.yaml` (`config.ConfigFileName`) is tolerated; a malformed one aborts with `load configuration: ...` rather than degrading to defaults. Normalization is a post-pass over the merged result, so `OllamaURL` is scheme-qualified, `NumCtx` is `"auto"`, `"max"`, or a canonicalized positive integer, and `Ignore` is trimmed and duplicate-free by the time `internal/ollama` sees it.
 
-| Variable | Default | Description |
-|----------|---------|-------------|
-| `CODE_REDUCER_MODEL_ID` | `ornith:9b` | Ollama model identifier |
-| `CODE_REDUCER_LANGUAGE` | *(empty)* | Output language override |
-| `OLLAMA_BASE_URL` | `http://localhost:11434` | Ollama API base URL |
-| `OLLAMA_NUM_CTX` | `8192` | Ollama context window size |
+Defaults you inherit when nothing overrides them: `DefaultOllamaURL = "http://localhost:11434"`, `DefaultNumCtx = "auto"`, `DefaultKeepAlive = "10m"`, `DefaultReasoningEffort = "low"`, `DefaultExtractReasoningEffort = "off"`, `DefaultDocsDir = "wiki"`, `DefaultLanguage = "English"`.
 
-### CLI Flags
+Environment variables consumed by `internal/config`: `CODE_REDUCER_MODEL`, `CODE_REDUCER_OLLAMA_URL`, `OLLAMA_HOST`, `CODE_REDUCER_NUM_CTX`, `CODE_REDUCER_KEEP_ALIVE`, `CODE_REDUCER_REASONING_EFFORT`, `CODE_REDUCER_EXTRACT_REASONING_EFFORT`, `CODE_REDUCER_DOCS_DIR`, `CODE_REDUCER_LANGUAGE`. `OLLAMA_HOST` is overlaid before `CODE_REDUCER_OLLAMA_URL`, so the tool-scoped variable wins.
 
-| Flag | Type | Description |
-|------|------|-------------|
-| `--model-id` | string | Override Ollama model ID |
-| `--num-ctx` | int | Override context window size |
-| `--language` | string | Override output language |
-| `--search-path-hints` | []string | Path hints for search scoring |
-| `--search-limit` | int | Max search results to return |
+Two caveats that bite during setup:
 
-## Project Structure
+- Blank means "inherit", not "unset". `overlayString` treats a whitespace-only value as absent, so an env var or flag cannot clear a file-provided string; edit the file instead.
+- `Ignore`, `Sampling`, `ExtraInstructions`, and `Prompts` are replaced wholesale by whichever layer supplies them. There is no list append semantics and no env/flag path for these four fields.
 
-```
-.
-├── cmd/                    # CLI commands (init, read, search, setup, update)
-├── internal/
-│   ├── config/            # Configuration loading, resolution, persistence
-│   ├── engine/            # LLM-based synthesis orchestration (Map-Reduce pipeline)
-│   ├── search/            # BM25 full-text search over markdown sections
-│   ├── security/          # Path-traversal-safe resolution and file locking
-│   └── tools/             # Safe filesystem ops, git verification, markdown parsing
-└── main.go                # Entry point
-```
-
-## Quick Start Workflow
-
-1. **Clone** the repository and ensure it's a valid Git repo
-2. **Run `setup`** (or use `--model-id`, `--ollama-base-url` flags for non-interactive setup)
-3. **Run `init`** to generate initial documentation pages
-4. **Run `update`** for incremental updates after code changes
-5. **Run `search`** to query documentation sections
-6. **Run `read`** to view specific documentation pages or sections
-
-## Error Handling
-
-- Fail-fast pattern: functions return immediately on error without recovery or retry
-- All errors wrapped with `fmt.Errorf("...: %w", err)` for context preservation
-- No synchronization primitives (locks, mutexes, channels, atomics) in config module
-- Path traversal protection via `security.SafeResolve` before all filesystem operations
+Persistent flags on `RootCmd`: `--model`, `--ollama-url`, `--num-ctx`, `--effort`, `--docs-dir`, `--language`. Commands: `generate` (`--force`, `--extract-effort`), `search <query>` (`--path`/`-p`, `--limit`/`-n`), `read <doc_path>` (`--section`/`-s`), `cache stats`, `cache clean`, `setup`. `root.go` sets `SilenceUsage`/`SilenceErrors` and `CompletionOptions.DisableDefaultCmd`, so failure diagnostics come from `main.go` on `os.Stderr` as `Execution failed: %v` with exit status 1.
 
 ## Task Routing
 
-| Goal / Task | Module Doc | Key Source Files |
-|---|---|---|
-| Run initial synthesis | `internal/engine/README.md` | `engine.go`, `orchestrator.go` |
-| Run incremental update | `internal/engine/README.md` | `orchestrator.go`, `metadata_cache.go` |
-| Configure LLM backend | `internal/config/README.md` | `config.go`, `resolve.go` |
-| Manage extraction steps | `internal/config/README.md` | `config.go`, `extraction_steps.go` |
-| Search documentation | `internal/search/README.md` | `search.go`, `bm25.go` |
-| Validate paths & locking | `internal/security/README.md` | `safe_resolve.go`, `lock.go` |
-| Safe file I/O operations | `internal/tools/README.md` | `file_ops.go`, `gitignore.go` |
-| Markdown parsing utilities | `internal/tools/README.md` | `markdown.go`, `heading.go` |
-| Discover code files | `internal/tools/README.md` | `discover.go` |
-| Verify git repository | `internal/tools/README.md` | `git.go` |
-| Pipeline orchestration | `internal/engine/README.md` | `pipeline.go`, `llm_client.go` |
-| Chunking & batching | `internal/engine/README.md` | `chunking.go` |
-| Finalize wiki output | `internal/engine/README.md` | `finalize.go` |
-| Configuration persistence | `internal/config/README.md` | `io.go` |
-| Configuration resolution | `internal/config/README.md` | `resolve.go` |
-| Metadata cache management | `internal/engine/README.md` | `metadata_cache.go` |
+| Task | Source Files | Module Doc |
+| --- | --- | --- |
+| Add or change a CLI command, flag, or the interactive wizard | `main.go`, `cmd/root.go`, `cmd/generate.go`, `cmd/search.go`, `cmd/read.go`, `cmd/cache.go`, `cmd/setup.go` | [modules/cmd.md](modules/cmd.md) |
+| Change a config key, its YAML schema, precedence, or validation | `internal/config/config.go`, `internal/config/io.go`, `internal/config/resolve.go` | [modules/internal/config.md](modules/internal/config.md) |
+| Tune the Ollama request, sampling params, think-effort resolution, or `num_ctx` budget | `internal/ollama/client.go`, `internal/ollama/metadata.go` | [modules/internal/ollama.md](modules/internal/ollama.md) |
+| Change prompt wording, cache key composition, token budgeting, or document rendering | `internal/pipeline/runner.go`, `internal/pipeline/prompts.go`, `internal/pipeline/budget.go`, `internal/pipeline/render.go`, `internal/pipeline/finalize.go` | [modules/internal/pipeline.md](modules/internal/pipeline.md) |
+| Change repository discovery, symbol extraction, or the generated repo map | `internal/analyze/discover.go`, `internal/analyze/types.go`, `internal/analyze/extract_go.go`, `internal/analyze/extract_generic.go`, `internal/analyze/graph.go` | [modules/internal/analyze.md](modules/internal/analyze.md) |
+| Change cache identity or on-disk artifact layout under `.code-reducer/cache` | `internal/cache/cache.go`, `internal/cache/keys.go` | [modules/internal/cache.md](modules/internal/cache.md) |
+| Change full-text search ranking, anchor addressing, or section reads | `internal/search/search.go` | [modules/internal/search.md](modules/internal/search.md) |
+| Change path containment, the lock file, or state directory permissions | `internal/security/security.go` | [modules/internal/security.md](modules/internal/security.md) |
+| Change filesystem helpers, atomic writes, `.gitignore` handling, or the `git` subprocess call | `internal/tools/file_tools.go`, `internal/tools/git_tools.go`, `internal/tools/markdown.go` | [modules/internal/tools.md](modules/internal/tools.md) |
+| Change CI, release matrix, CodeQL, or Pages deployment | `.github/workflows/ci.yml`, `.github/workflows/release.yml`, `.github/workflows/security.yml`, `.github/workflows/codeql.yml`, `.github/workflows/deploy.yml` | [modules/root.md](modules/root.md) |
