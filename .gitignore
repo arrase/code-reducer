@@ -1,4 +1,3 @@
-.code-reducer.lock
 code-reducer
 
 # IDEs and Editors
@@ -19,3 +18,4 @@ site/
 # SonarQube
 .scannerwork/
 coverage.out
+.code-reducer/

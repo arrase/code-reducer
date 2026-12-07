@@ -1,6 +1,7 @@
 package security_test
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -77,24 +78,31 @@ func TestSafeResolveSymlinkEscape(t *testing.T) {
 
 func TestAcquireLock(t *testing.T) {
 	repoRoot := t.TempDir()
+	lockPath := filepath.Join(repoRoot, security.StateDirName, security.LockFileName)
 
 	lock1, err := security.AcquireLock(repoRoot)
 	if err != nil {
 		t.Fatalf("AcquireLock() failed: %v", err)
 	}
-	if lock1 == nil {
-		t.Fatal("Expected lock, got nil")
+	if _, err := os.Stat(lockPath); err != nil {
+		t.Fatalf("Expected lockfile at %s: %v", lockPath, err)
 	}
 
 	// Try to acquire again
 	_, err = security.AcquireLock(repoRoot)
-	if err == nil {
-		t.Fatal("AcquireLock() should have failed when lock is already held")
+	if !errors.Is(err, security.ErrLockHeld) {
+		t.Fatalf("AcquireLock() error = %v, want ErrLockHeld", err)
 	}
 
-	// Unlock
+	// Unlock (idempotent)
 	if err := lock1.Unlock(); err != nil {
 		t.Errorf("Unlock() failed: %v", err)
+	}
+	if err := lock1.Unlock(); err != nil {
+		t.Errorf("second Unlock() failed: %v", err)
+	}
+	if _, err := os.Stat(lockPath); !os.IsNotExist(err) {
+		t.Fatalf("Expected lockfile to be removed after Unlock(), stat err = %v", err)
 	}
 
 	// Acquire again after unlock

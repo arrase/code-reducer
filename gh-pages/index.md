@@ -6,11 +6,11 @@ hide:
 <div class="hero-section">
   <div class="hero-eyebrow">
     <i class="fa-solid fa-file-code" aria-hidden="true"></i>
-    <span>Hierarchical Map-Reduce Wiki Generator</span>
+    <span>Static-Grounded Local LLM Wiki Generator</span>
   </div>
   <h1>Code Reducer</h1>
   <p class="hero-subtitle">
-    A lightweight, high-performance command-line tool written in Go that automatically generates developer-friendly documentation wikis for extensive repositories using local LLMs via Ollama.
+    A lightweight Go CLI that generates, verifies, and queries grounded architecture and module documentation wikis for codebases using local LLMs via Ollama.
   </p>
   <div class="hero-badges">
     <a href="https://go.dev/"><img src="https://img.shields.io/badge/Go-1.26%2B-00ADD8?style=flat&logo=go" alt="Go Version"></a>
@@ -35,48 +35,48 @@ hide:
 
 <div class="section-header">
   <h2>Key Features</h2>
-  <span>Recursive synthesis &amp; incremental caching</span>
+  <span>Static analysis, KV-cache efficiency &amp; Merkle caching</span>
 </div>
 
 <div class="projects-grid">
   <div class="feature-card">
     <i class="fa-solid fa-sitemap feature-icon" aria-hidden="true"></i>
-    <h3>Hierarchical Map-Reduce Pipeline</h3>
-    <p>Recursively breaks codebase synthesis into structured Map and Reduce phases to document arbitrary repo sizes within strict context limits.</p>
+    <h3>Static-Grounded 5-Stage Pipeline</h3>
+    <p>Extracts AST symbols, imports, manifests, and dependency graphs offline, then runs fast-path topological module synthesis without context bloat.</p>
   </div>
   <div class="feature-card">
     <i class="fa-solid fa-user-shield feature-icon" aria-hidden="true"></i>
-    <h3>Private & Local LLMs</h3>
-    <p>Zero cloud dependencies or API costs. Leverages local Ollama instances (e.g. <code>ornith:9b</code>, <code>gemma4:26b</code>) to keep code private.</p>
+    <h3>Ollama Auto-Discovery &amp; KV Reuse</h3>
+    <p>Introspects <code>/api/show</code> for capabilities, context limits, thinking levels, and sampling params while keeping prompts prefix-stable for KV/SSM cache hits.</p>
+  </div>
+  <div class="feature-card">
+    <i class="fa-solid fa-bolt feature-icon" aria-hidden="true"></i>
+    <h3>Content-Addressed Merkle Cache</h3>
+    <p>Stores per-artifact JSON blobs under <code>.code-reducer/cache/</code> with stage-scoped SHA-256 keys for instant no-op reruns, resume on interrupt, and branch switching.</p>
   </div>
   <div class="feature-card">
     <i class="fa-solid fa-sliders feature-icon" aria-hidden="true"></i>
-    <h3>Customizable &amp; Multilingual</h3>
-    <p>Tailor extraction steps, synthesis prompts, Mermaid diagram rules, and output language (<code>--language</code>) directly via <code>.code-reducer.yaml</code>.</p>
+    <h3>Minimal Config &amp; Multilingual Output</h3>
+    <p>Clean <code>.code-reducer.yaml</code> with 4-tier precedence (CLI &gt; Env &gt; YAML &gt; Defaults), optional prompt overrides, and target language selection (<code>--language</code>).</p>
   </div>
   <div class="feature-card">
     <i class="fa-solid fa-lock feature-icon" aria-hidden="true"></i>
     <h3>Enterprise Security Sandbox</h3>
-    <p>Hardened filesystem guards featuring bottom-up symlink traversal checks, atomic process locking, and TOCTOU-safe atomic file writing.</p>
-  </div>
-  <div class="feature-card">
-    <i class="fa-solid fa-bolt feature-icon" aria-hidden="true"></i>
-    <h3>Smart Incremental Updates</h3>
-    <p>Uses SHA256 file hashing, fact-diff short-circuiting, and top-level summary checks to skip redundant directory and global re-synthesis.</p>
+    <p>Symlink-safe path containment (<code>SafeResolve</code>), atomic <code>O_EXCL</code> process locking (<code>.code-reducer/lock</code>), and atomic temp-file writes.</p>
   </div>
   <div class="feature-card">
     <i class="fa-solid fa-magnifying-glass feature-icon" aria-hidden="true"></i>
     <h3>BM25 Search &amp; Deterministic Wiki</h3>
-    <p>Built-in <code>search</code> and <code>read</code> CLI commands with source-path boosting, plus automatic Mermaid sanitization, link repair, and index generation.</p>
+    <p>Built-in <code>search</code> and <code>read</code> commands with provenance headers and path boosting, plus deterministic Public API tables, Mermaid sanitization, and link checks.</p>
   </div>
 </div>
 
 <div class="section-header">
-  <h2>Resource Efficiency &amp; VRAM Footprint</h2>
-  <span>Optimized for local consumer GPUs</span>
+  <h2>Resource Efficiency &amp; Local GPU Execution</h2>
+  <span>Fixed context budgeting &amp; zero model reloads</span>
 </div>
 
-Designed specifically for developer workstations and local GPU acceleration, **Code-Reducer** operates efficiently within consumer hardware constraints. Operating with a 15,000 token context window (`15K`) under Ollama, VRAM consumption remains stable at approximately **6.5 GB**:
+Designed for local workstations, **Code-Reducer** runs strictly sequentially (`concurrency = 1`) with a fixed `num_ctx`, `keep_alive: 10m`, and thinking-aware context reserves so Ollama keeps the model warm without VRAM multiplication or reload churn.
 
 ![VRAM Usage](screenshots/vram_usage.png)
 
@@ -85,7 +85,7 @@ Designed specifically for developer workstations and local GPU acceleration, **C
   <span>Architecture, caching &amp; CLI reference</span>
 </div>
 
-Explore the documentation guides below to learn more about Code-Reducer's design, configuration, and workflows:
+Explore the guides below to learn more about Code-Reducer's design, configuration, and workflows:
 
 <div class="projects-grid">
   <a href="architecture/" class="feature-card">
@@ -93,55 +93,55 @@ Explore the documentation guides below to learn more about Code-Reducer's design
       <i class="fa-solid fa-cubes feature-icon" aria-hidden="true"></i>
       <span class="card-badge">Read →</span>
     </div>
-    <h3>Architecture & Map-Reduce Engine</h3>
-    <p>Deep dive into <code>DirNode</code> prefix trees, context-budgeted chunking, deterministic wiki finalization, and pure-Go BM25 section search.</p>
+    <h3>Architecture &amp; Pipeline</h3>
+    <p>Deep dive into offline static analysis, thinking-aware token budgeting, topological module synthesis, deterministic finalization, and BM25 search.</p>
   </a>
   <a href="map-reduce-caching/" class="feature-card">
     <div class="card-top">
       <i class="fa-solid fa-database feature-icon" aria-hidden="true"></i>
       <span class="card-badge">Read →</span>
     </div>
-    <h3>Incremental Updates & Caching</h3>
-    <p>Learn how SHA256 state tracking, fact-level short-circuiting, bottom-up propagation, and <code>steps_hash</code> invalidation minimize LLM calls.</p>
+    <h3>Merkle Cache &amp; KV-Cache</h3>
+    <p>Learn how stage-scoped SHA-256 Merkle keys, atomic persistence, phase batching, and shared prefixes minimize LLM calls and prompt eval time.</p>
   </a>
   <a href="security-concurrency/" class="feature-card">
     <div class="card-top">
       <i class="fa-solid fa-shield-halved feature-icon" aria-hidden="true"></i>
       <span class="card-badge">Read →</span>
     </div>
-    <h3>Security Sandbox & Concurrency</h3>
-    <p>Understand <code>SafeResolve</code> traversal guards, atomic process locking with <code>O_EXCL</code>, and TOCTOU symlink protection.</p>
+    <h3>Security Sandbox &amp; Concurrency</h3>
+    <p>Understand <code>SafeResolve</code> traversal guards, atomic locking in <code>.code-reducer/lock</code>, and TOCTOU-safe atomic file writes.</p>
   </a>
   <a href="configuration/" class="feature-card">
     <div class="card-top">
       <i class="fa-solid fa-gears feature-icon" aria-hidden="true"></i>
       <span class="card-badge">Read →</span>
     </div>
-    <h3>Configuration & Prompts</h3>
-    <p>Complete reference for <code>.code-reducer.yaml</code>, 4-tier config resolution, <code>language</code> &amp; <code>quickstart_prompt</code> settings, and extraction pipelines.</p>
+    <h3>Configuration &amp; Prompts</h3>
+    <p>Reference for minimal <code>.code-reducer.yaml</code>, 4-tier resolution, Ollama sampling auto-discovery, thinking effort, and optional prompt overrides.</p>
   </a>
   <a href="cli-wizard/" class="feature-card">
     <div class="card-top">
       <i class="fa-solid fa-terminal feature-icon" aria-hidden="true"></i>
       <span class="card-badge">Read →</span>
     </div>
-    <h3>CLI Commands & Setup Wizard</h3>
-    <p>Guide to <code>setup</code>, <code>init</code>, <code>update</code>, <code>search</code>, and <code>read</code> subcommands, persistent flags, and interactive setup flows.</p>
+    <h3>CLI Commands &amp; Setup Wizard</h3>
+    <p>Guide to <code>setup</code>, <code>generate</code>, <code>search</code>, <code>read</code>, and <code>cache</code> subcommands, persistent flags, and interactive setup.</p>
   </a>
   <a href="performance-vram/" class="feature-card">
     <div class="card-top">
       <i class="fa-solid fa-microchip feature-icon" aria-hidden="true"></i>
       <span class="card-badge">Read →</span>
     </div>
-    <h3>Performance & VRAM Usage</h3>
-    <p>VRAM benchmarking, context window budgeting metrics, multi-pass reduction throughput, and hardware recommendations.</p>
+    <h3>Performance &amp; VRAM Usage</h3>
+    <p>Token budgeting, thinking-reserve math, KV/SSM cache efficiency, and local GPU configuration guidance.</p>
   </a>
   <a href="installation/" class="feature-card">
     <div class="card-top">
       <i class="fa-solid fa-download feature-icon" aria-hidden="true"></i>
       <span class="card-badge">Read →</span>
     </div>
-    <h3>Installation & Building</h3>
-    <p>Step-by-step instructions for building Code-Reducer from source using Go 1.26+, binary installation, and Ollama integration.</p>
+    <h3>Installation &amp; Building</h3>
+    <p>Step-by-step instructions for building Code-Reducer from source using Go 1.26+, downloading releases, and running your first wiki generation.</p>
   </a>
 </div>

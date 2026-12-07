@@ -1,7 +1,7 @@
 package tools
 
 import (
-	"bytes"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -16,54 +16,9 @@ const (
 	defaultFilePerm = 0644
 )
 
-var (
-	skippedFileNames = map[string]bool{
-		"go.sum":                   true,
-		"package-lock.json":        true,
-		"pnpm-lock.yaml":           true,
-		"mkdocs.yml":               true,
-		"mkdocs.yaml":              true,
-		"sonar-project.properties": true,
-		"LICENSE":                  true,
-		"Makefile":                 true,
-		"Dockerfile":               true,
-	}
-
-	skippedExtensions = map[string]bool{
-		".lock":  true,
-		".md":    true,
-		".txt":   true,
-		".svg":   true,
-		".png":   true,
-		".jpg":   true,
-		".jpeg":  true,
-		".gif":   true,
-		".ico":   true,
-		".pdf":   true,
-		".bin":   true,
-		".exe":   true,
-		".so":    true,
-		".dylib": true,
-		".dll":   true,
-		".wasm":  true,
-		".pyc":   true,
-	}
-
-	skippedTestSuffixes = []string{
-		"_test.go",
-		".test.js",
-		".test.ts",
-		".test.tsx",
-		".spec.js",
-		".spec.ts",
-		".spec.tsx",
-		"_test.py",
-	}
-)
-
-// FileExistsSafely resolves the virtual path inside the repository and checks if the file exists.
-func FileExistsSafely(repoRoot, virtualPath string) bool {
-	safePath, err := security.SafeResolve(repoRoot, virtualPath)
+// FileExistsSafely resolves relPath inside repoRoot and reports whether it exists.
+func FileExistsSafely(repoRoot, relPath string) bool {
+	safePath, err := security.SafeResolve(repoRoot, relPath)
 	if err != nil {
 		return false
 	}
@@ -71,36 +26,44 @@ func FileExistsSafely(repoRoot, virtualPath string) bool {
 	return err == nil
 }
 
-// RemoveFileSafely resolves the virtual path inside the repository and removes the file, ignoring if it does not exist.
-func RemoveFileSafely(repoRoot, virtualPath string) error {
-	safePath, err := security.SafeResolve(repoRoot, virtualPath)
+// RemoveFileSafely resolves relPath inside repoRoot and removes it if present.
+func RemoveFileSafely(repoRoot, relPath string) error {
+	safePath, err := security.SafeResolve(repoRoot, relPath)
 	if err != nil {
 		return err
 	}
-	if err := os.Remove(safePath); err != nil && !os.IsNotExist(err) {
+	if err := os.Remove(safePath); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
 	return nil
 }
 
-// ReadFileSafely resolves the virtual path inside the repository and reads the file content.
-func ReadFileSafely(repoRoot, virtualPath string) ([]byte, error) {
-	safePath, err := security.SafeResolve(repoRoot, virtualPath)
+// ReadFileSafely resolves relPath inside repoRoot and reads its raw bytes.
+func ReadFileSafely(repoRoot, relPath string) ([]byte, error) {
+	safePath, err := security.SafeResolve(repoRoot, relPath)
 	if err != nil {
 		return nil, err
 	}
 	return os.ReadFile(safePath)
 }
 
-// WriteFileAtomic writes data to a file atomically by first writing to a temporary file
-// and then renaming it to the target path.
-func WriteFileAtomic(targetPath string, data []byte, perm os.FileMode) error {
-	dir := filepath.Dir(targetPath)
+// ReadFile reads a file at path and returns its contents as a string.
+func ReadFile(path string) (string, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return "", err
+	}
+	return string(data), nil
+}
+
+// WriteFileAtomic writes data to path atomically via a temp file + rename.
+func WriteFileAtomic(path string, data []byte) error {
+	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, defaultDirPerm); err != nil {
 		return fmt.Errorf("failed to create directory: %w", err)
 	}
 
-	tmpFile, err := os.CreateTemp(dir, filepath.Base(targetPath)+".tmp.*")
+	tmpFile, err := os.CreateTemp(dir, filepath.Base(path)+".tmp.*")
 	if err != nil {
 		return fmt.Errorf("failed to create temp file: %w", err)
 	}
@@ -115,7 +78,7 @@ func WriteFileAtomic(targetPath string, data []byte, perm os.FileMode) error {
 	}()
 
 	if _, err := tmpFile.Write(data); err != nil {
-		return fmt.Errorf("failed to write to temp file: %w", err)
+		return fmt.Errorf("failed to write temp file: %w", err)
 	}
 	if err := tmpFile.Sync(); err != nil {
 		return fmt.Errorf("failed to sync temp file: %w", err)
@@ -123,11 +86,10 @@ func WriteFileAtomic(targetPath string, data []byte, perm os.FileMode) error {
 	if err := tmpFile.Close(); err != nil {
 		return fmt.Errorf("failed to close temp file: %w", err)
 	}
-	if err := os.Chmod(tmpName, perm); err != nil {
+	if err := os.Chmod(tmpName, defaultFilePerm); err != nil {
 		return fmt.Errorf("failed to chmod temp file: %w", err)
 	}
-
-	if err := os.Rename(tmpName, targetPath); err != nil {
+	if err := os.Rename(tmpName, path); err != nil {
 		return fmt.Errorf("failed to rename temp file: %w", err)
 	}
 
@@ -135,50 +97,52 @@ func WriteFileAtomic(targetPath string, data []byte, perm os.FileMode) error {
 	return nil
 }
 
-// WriteFileSafely resolves the virtual path inside the repository and writes content.
-// It ensures that directories are created and uses a TOCTOU-safe write pattern.
-func WriteFileSafely(repoRoot, virtualPath string, content []byte) error {
-	safePath, err := security.SafeResolve(repoRoot, virtualPath)
+// WriteFileSafely resolves relPath inside repoRoot and writes content atomically.
+func WriteFileSafely(repoRoot, relPath string, content []byte) error {
+	safePath, err := security.SafeResolve(repoRoot, relPath)
 	if err != nil {
 		return err
 	}
-	return WriteFileAtomic(safePath, content, defaultFilePerm)
+	return WriteFileAtomic(safePath, content)
 }
 
-// EnsureGitignoreHasLockfile ensures that the lockfile .code-reducer.lock is in the .gitignore.
-func EnsureGitignoreHasLockfile(repoRoot string) error {
+// EnsureGitignoreEntry ensures entry is listed in <repoRoot>/.gitignore.
+func EnsureGitignoreEntry(repoRoot, entry string) error {
+	entry = strings.TrimSpace(entry)
+	if entry == "" {
+		return nil
+	}
+
 	gitignorePath, err := security.SafeResolve(repoRoot, ".gitignore")
 	if err != nil {
 		return err
 	}
 
 	data, err := os.ReadFile(gitignorePath)
-	if err != nil && !os.IsNotExist(err) {
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("error reading .gitignore: %w", err)
 	}
 
-	lines := strings.Split(string(data), "\n")
-	for _, line := range lines {
-		if strings.TrimSpace(line) == security.LockFileName {
+	want := strings.TrimSuffix(entry, "/")
+	for _, line := range strings.Split(string(data), "\n") {
+		if strings.TrimSuffix(strings.TrimSpace(line), "/") == want {
 			return nil
 		}
 	}
 
-	contentToAppend := "# Code-Reducer Lockfile\n" + security.LockFileName + "\n"
+	toAppend := entry + "\n"
 	if len(data) > 0 && data[len(data)-1] != '\n' {
-		contentToAppend = "\n" + contentToAppend
+		toAppend = "\n" + toAppend
 	}
-
-	data = append(data, []byte(contentToAppend)...)
-
-	return WriteFileAtomic(gitignorePath, data, defaultFilePerm)
+	data = append(data, []byte(toAppend)...)
+	return WriteFileAtomic(gitignorePath, data)
 }
 
-// LoadGitignore reads the .gitignore file from repoRoot and returns its active ignore patterns.
+// LoadGitignore reads <repoRoot>/.gitignore and returns its active non-comment patterns.
 func LoadGitignore(repoRoot string) ([]string, error) {
 	data, err := ReadFileSafely(repoRoot, ".gitignore")
 	if err != nil {
-		if os.IsNotExist(err) {
+		if errors.Is(err, os.ErrNotExist) {
 			return nil, nil
 		}
 		return nil, err
@@ -195,89 +159,14 @@ func LoadGitignore(repoRoot string) ([]string, error) {
 	return patterns, nil
 }
 
-// ShouldIgnoreFile checks if a file (specified by relative path) is ignored.
-func ShouldIgnoreFile(relPath string, gitIgnore *ignore.GitIgnore) bool {
-	slashRelPath := filepath.ToSlash(relPath)
-
-	// 1. Check user-defined ignores (config + gitignore)
-	if gitIgnore.MatchesPath(slashRelPath) {
-		return true
-	}
-
-	// 2. Check path components for dot-prefixed items or .egg-info
-	components := strings.Split(slashRelPath, "/")
-	for _, comp := range components {
-		if strings.HasPrefix(comp, ".") || strings.HasSuffix(comp, ".egg-info") {
-			return true
-		}
-	}
-
-	return false
-}
-
-func shouldSkipCodeFile(name string) bool {
-	if skippedFileNames[name] || skippedExtensions[strings.ToLower(filepath.Ext(name))] {
-		return true
-	}
-	if strings.HasPrefix(name, "test_") && strings.HasSuffix(name, ".py") {
-		return true
-	}
-	for _, suffix := range skippedTestSuffixes {
-		if strings.HasSuffix(name, suffix) {
-			return true
-		}
-	}
-	return false
-}
-
-func isBinaryFile(path string) bool {
-	f, err := os.Open(path)
+// LoadGitignoreMatcher compiles <repoRoot>/.gitignore together with extraPatterns.
+func LoadGitignoreMatcher(repoRoot string, extraPatterns ...string) (*ignore.GitIgnore, error) {
+	patterns, err := LoadGitignore(repoRoot)
 	if err != nil {
-		return false
+		return nil, err
 	}
-	defer f.Close()
-
-	var buf [512]byte
-	n, _ := f.Read(buf[:])
-	return bytes.IndexByte(buf[:n], 0) != -1
-}
-
-// DiscoverCodeFiles recursively walks the codebase to find high-signal source files.
-// It ignores build, dependency, and output files, as well as any paths in the custom ignores list.
-func DiscoverCodeFiles(repoRoot string, ignores []string) ([]string, error) {
-	var files []string
-	gitIgnore := ignore.CompileIgnoreLines(ignores...)
-
-	err := filepath.WalkDir(repoRoot, func(path string, d os.DirEntry, err error) error {
-		if err != nil {
-			return fmt.Errorf("error walking path %s: %w", path, err)
-		}
-
-		if path == repoRoot {
-			return nil
-		}
-
-		rel, err := filepath.Rel(repoRoot, path)
-		if err != nil {
-			return fmt.Errorf("failed to get relative path for %s: %w", path, err)
-		}
-
-		slashRel := filepath.ToSlash(rel)
-
-		if d.IsDir() {
-			if ShouldIgnoreFile(slashRel, gitIgnore) {
-				return filepath.SkipDir
-			}
-			return nil
-		}
-
-		if !d.Type().IsRegular() || ShouldIgnoreFile(slashRel, gitIgnore) || shouldSkipCodeFile(d.Name()) || isBinaryFile(path) {
-			return nil
-		}
-
-		files = append(files, slashRel)
-		return nil
-	})
-
-	return files, err
+	all := make([]string, 0, len(patterns)+len(extraPatterns))
+	all = append(all, patterns...)
+	all = append(all, extraPatterns...)
+	return ignore.CompileIgnoreLines(all...), nil
 }

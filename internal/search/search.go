@@ -24,18 +24,22 @@ const (
 	bodyWeight        = 1.0
 	pathHintBoost     = 2.0
 	provenancePrefix  = "> **Module:**"
+	depsPrefix        = "> **Depends On:**"
 	sourceFilesMarker = "**Source Files:**"
+	usedByMarker      = "**Used By:**"
 )
 
 // SearchResult represents a ranked documentation section returned by SearchWiki.
 type SearchResult struct {
-	Page    string
-	Anchor  string
-	Target  string
-	Heading string
-	Snippet string
-	Sources []string
-	Score   float64
+	Page      string
+	Anchor    string
+	Target    string
+	Heading   string
+	Snippet   string
+	Sources   []string
+	DependsOn []string
+	UsedBy    []string
+	Score     float64
 }
 
 type wikiSection struct {
@@ -46,6 +50,8 @@ type wikiSection struct {
 	body        string
 	modPath     string
 	sources     []string
+	dependsOn   []string
+	usedBy      []string
 	titleTerms  map[string]int
 	sourceTerms map[string]int
 	bodyTerms   map[string]int
@@ -189,37 +195,63 @@ func discoverWikiMarkdownFiles(docsAbs string) ([]string, error) {
 	return files, nil
 }
 
-func parseProvenance(markdown, pageRel string) (string, []string) {
-	var modPath string
-	var sources []string
+type docProvenance struct {
+	modPath   string
+	sources   []string
+	dependsOn []string
+	usedBy    []string
+}
 
-	for _, line := range strings.Split(markdown, "\n") {
+func isProvenanceLine(trimmed string) bool {
+	return strings.HasPrefix(trimmed, provenancePrefix) || strings.HasPrefix(trimmed, depsPrefix)
+}
+
+func parseProvenance(markdown, pageRel string) docProvenance {
+	var prov docProvenance
+
+	for line := range strings.SplitSeq(markdown, "\n") {
 		trimmed := strings.TrimSpace(line)
-		if !strings.HasPrefix(trimmed, provenancePrefix) {
-			continue
+		if level, _, ok := tools.ParseATXHeading(trimmed); ok && level >= 2 {
+			break
 		}
+		applyProvenanceLine(&prov, trimmed)
+	}
+
+	if prov.modPath == "" {
+		prov.modPath = inferModulePath(pageRel)
+	}
+	return prov
+}
+
+func applyProvenanceLine(prov *docProvenance, trimmed string) {
+	if strings.HasPrefix(trimmed, provenancePrefix) {
 		modPart, srcPart, hasSrc := strings.Cut(trimmed, "|")
 		if ticks := extractBacktickValues(modPart); len(ticks) > 0 {
-			modPath = ticks[0]
+			prov.modPath = ticks[0]
 		}
 		if hasSrc && strings.Contains(srcPart, sourceFilesMarker) {
-			sources = extractBacktickValues(srcPart)
+			prov.sources = extractBacktickValues(srcPart)
 		}
-		break
+		return
 	}
-
-	if modPath == "" && strings.HasPrefix(pageRel, "modules/") && strings.HasSuffix(pageRel, "/README.md") {
-		inferred := strings.TrimSuffix(strings.TrimPrefix(pageRel, "modules/"), "/README.md")
-		if inferred == "" {
-			modPath = "."
-		} else {
-			modPath = inferred
+	if strings.HasPrefix(trimmed, depsPrefix) {
+		depsPart, usedByPart, hasUsedBy := strings.Cut(trimmed, "|")
+		prov.dependsOn = extractBacktickValues(depsPart)
+		if hasUsedBy && strings.Contains(usedByPart, usedByMarker) {
+			prov.usedBy = extractBacktickValues(usedByPart)
 		}
-	} else if modPath == "" && pageRel == "modules/README.md" {
-		modPath = "."
 	}
+}
 
-	return modPath, sources
+func inferModulePath(pageRel string) string {
+	if !strings.HasPrefix(pageRel, "modules/") || !strings.HasSuffix(pageRel, ".md") {
+		return ""
+	}
+	inferred := strings.TrimSuffix(strings.TrimPrefix(pageRel, "modules/"), ".md")
+	if inferred == "" || inferred == "root" {
+		return "."
+	}
+	return inferred
 }
 
 func extractBacktickValues(s string) []string {
@@ -276,7 +308,7 @@ func isLeadingDocumentH1(level int, hasH1 bool, curAnchor string, sectionCount i
 	return level == 1 && !hasH1 && curAnchor == "" && sectionCount == 0 && strings.TrimSpace(strings.Join(curBody, "\n")) == ""
 }
 
-func appendSection(sections []wikiSection, pageRel, anchor, heading string, bodyLines []string, modPath string, sources []string) []wikiSection {
+func appendSection(sections []wikiSection, pageRel, anchor, heading string, bodyLines []string, prov docProvenance) []wikiSection {
 	body := strings.TrimSpace(strings.Join(bodyLines, "\n"))
 	if anchor == "" && body == "" {
 		return sections
@@ -285,11 +317,11 @@ func appendSection(sections []wikiSection, pageRel, anchor, heading string, body
 	if anchor != "" {
 		target = pageRel + "#" + anchor
 	}
-	return append(sections, buildWikiSection(pageRel, anchor, target, heading, body, modPath, sources))
+	return append(sections, buildWikiSection(pageRel, anchor, target, heading, body, prov))
 }
 
 func parseMarkdownSections(pageRel, markdown string) []wikiSection {
-	modPath, sources := parseProvenance(markdown, pageRel)
+	prov := parseProvenance(markdown, pageRel)
 	lines := strings.Split(markdown, "\n")
 	splitLevel := detectSplitHeadingLevel(lines)
 
@@ -311,7 +343,7 @@ func parseMarkdownSections(pageRel, markdown string) []wikiSection {
 			curBody = append(curBody, line)
 			continue
 		}
-		if strings.HasPrefix(strings.TrimSpace(line), provenancePrefix) {
+		if isProvenanceLine(strings.TrimSpace(line)) {
 			continue
 		}
 
@@ -328,7 +360,7 @@ func parseMarkdownSections(pageRel, markdown string) []wikiSection {
 			continue
 		}
 		if level == 1 || level == splitLevel {
-			rawSections = appendSection(rawSections, pageRel, curAnchor, curHeading, curBody, modPath, sources)
+			rawSections = appendSection(rawSections, pageRel, curAnchor, curHeading, curBody, prov)
 			curHeading = headingText
 			curAnchor = anchor
 			curBody = nil
@@ -337,19 +369,19 @@ func parseMarkdownSections(pageRel, markdown string) []wikiSection {
 
 		curBody = append(curBody, line)
 	}
-	rawSections = appendSection(rawSections, pageRel, curAnchor, curHeading, curBody, modPath, sources)
+	rawSections = appendSection(rawSections, pageRel, curAnchor, curHeading, curBody, prov)
 
 	if len(rawSections) == 0 {
-		rawSections = append(rawSections, buildWikiSection(pageRel, "", pageRel, curHeading, "", modPath, sources))
+		rawSections = append(rawSections, buildWikiSection(pageRel, "", pageRel, curHeading, "", prov))
 	}
 
 	return rawSections
 }
 
-func buildWikiSection(page, anchor, target, heading, body, modPath string, sources []string) wikiSection {
+func buildWikiSection(page, anchor, target, heading, body string, prov docProvenance) wikiSection {
 	titleTokens := append(tokenize(page), tokenize(heading)...)
-	sourceTokens := tokenize(modPath)
-	for _, src := range sources {
+	sourceTokens := tokenize(prov.modPath)
+	for _, src := range prov.sources {
 		sourceTokens = append(sourceTokens, tokenize(src)...)
 	}
 	bodyTokens := tokenize(body)
@@ -364,8 +396,10 @@ func buildWikiSection(page, anchor, target, heading, body, modPath string, sourc
 		target:      target,
 		heading:     heading,
 		body:        body,
-		modPath:     modPath,
-		sources:     sources,
+		modPath:     prov.modPath,
+		sources:     prov.sources,
+		dependsOn:   prov.dependsOn,
+		usedBy:      prov.usedBy,
 		titleTerms:  termFreqMap(titleTokens),
 		sourceTerms: termFreqMap(sourceTokens),
 		bodyTerms:   termFreqMap(bodyTokens),
@@ -436,13 +470,15 @@ func scoreAndRankSections(sections []wikiSection, queryTokens, pathHints []strin
 		}
 
 		results = append(results, SearchResult{
-			Page:    s.page,
-			Anchor:  s.anchor,
-			Target:  s.target,
-			Heading: s.heading,
-			Snippet: extractSnippet(s.body, s.heading, queryTokens),
-			Sources: s.sources,
-			Score:   score,
+			Page:      s.page,
+			Anchor:    s.anchor,
+			Target:    s.target,
+			Heading:   s.heading,
+			Snippet:   extractSnippet(s.body, s.heading, queryTokens),
+			Sources:   s.sources,
+			DependsOn: s.dependsOn,
+			UsedBy:    s.usedBy,
+			Score:     score,
 		})
 	}
 
@@ -493,7 +529,7 @@ func matchesPathHints(s wikiSection, pathHints []string) bool {
 func isProseLine(trimmed string) bool {
 	return trimmed != "" &&
 		!strings.HasPrefix(trimmed, "#") &&
-		!strings.HasPrefix(trimmed, provenancePrefix) &&
+		!isProvenanceLine(trimmed) &&
 		!strings.HasPrefix(trimmed, "<!--") &&
 		trimmed != "---" &&
 		!isTableSeparator(trimmed)

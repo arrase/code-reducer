@@ -1,287 +1,250 @@
 package cmd
 
 import (
-	"bufio"
 	"bytes"
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/arrase/code-reducer/internal/cache"
 	"github.com/arrase/code-reducer/internal/config"
-	"github.com/arrase/code-reducer/internal/engine"
 )
 
-func TestRootFlags(t *testing.T) {
-	// reset flags
-	modelIDFlag = ""
+func resetFlags() {
+	modelFlag = ""
+	ollamaURLFlag = ""
 	numCtxFlag = ""
+	effortFlag = ""
+	docsDirFlag = ""
 	languageFlag = ""
-
-	RootCmd.SetArgs([]string{"--model-id", "test-model", "--num-ctx", "4096", "--language", "Spanish", "help"}) // run something harmless like help
-	_ = RootCmd.Execute()
-
-	if modelIDFlag != "test-model" {
-		t.Errorf("Expected modelIDFlag to be 'test-model', got '%s'", modelIDFlag)
-	}
-
-	if numCtxFlag != "4096" {
-		t.Errorf("Expected numCtxFlag to be '4096', got '%s'", numCtxFlag)
-	}
-
-	if languageFlag != "Spanish" {
-		t.Errorf("Expected languageFlag to be 'Spanish', got '%s'", languageFlag)
-	}
+	generateForceFlag = false
+	generateExtractEffortFlag = ""
+	searchPathHintsFlag = nil
+	searchLimitFlag = 5
+	readSectionFlag = ""
 }
 
-func TestCheckInitStatus(t *testing.T) {
-	repoRoot := t.TempDir()
-	docsDir := filepath.Join(repoRoot, "docs")
-	docsRelDir := "docs" // engine expects relative or abs, let's use what checkInitStatus expects
-
-	// Test init before it is initialized
-	err := checkInitStatus(repoRoot, docsRelDir, engine.ModeInit)
-	if err != nil {
-		t.Errorf("Expected nil error for init on uninitialized project, got %v", err)
-	}
-
-	// Test update before it is initialized
-	err = checkInitStatus(repoRoot, docsRelDir, engine.ModeUpdate)
-	if err == nil {
-		t.Errorf("Expected error for update on uninitialized project, got nil")
-	}
-
-	// Mock initialized state by creating docs dir and metadata file
-	err = os.MkdirAll(docsDir, 0755)
-	if err != nil {
-		t.Fatalf("Failed to create docs dir: %v", err)
-	}
-	stateFile := filepath.Join(docsDir, ".metadata.json")
-	err = os.WriteFile(stateFile, []byte("{}"), 0644)
-	if err != nil {
-		t.Fatalf("Failed to create metadata file: %v", err)
-	}
-
-	// Test init after it is initialized
-	err = checkInitStatus(repoRoot, docsRelDir, engine.ModeInit)
-	if err == nil {
-		t.Errorf("Expected error for init on initialized project, got nil")
-	}
-
-	// Test update after it is initialized
-	err = checkInitStatus(repoRoot, docsRelDir, engine.ModeUpdate)
-	if err != nil {
-		t.Errorf("Expected nil error for update on initialized project, got %v", err)
-	}
-}
-
-func TestPromptString(t *testing.T) {
-	input := "test-input\n"
-	reader := bufio.NewReader(bytes.NewBufferString(input))
-
-	result, err := promptString(reader, "Prompt", "default")
-	if err != nil {
-		t.Errorf("Unexpected error: %v", err)
-	}
-	if result != "test-input" {
-		t.Errorf("Expected 'test-input', got '%s'", result)
-	}
-
-	// Test empty input falls back to default
-	input = "\n"
-	reader = bufio.NewReader(bytes.NewBufferString(input))
-	result, err = promptString(reader, "Prompt", "default")
-	if err != nil {
-		t.Errorf("Unexpected error: %v", err)
-	}
-	if result != "default" {
-		t.Errorf("Expected 'default', got '%s'", result)
-	}
-}
-
-func TestPromptStringList(t *testing.T) {
-	input := "a, b, c\n"
-	reader := bufio.NewReader(bytes.NewBufferString(input))
-
-	result, err := promptStringList(reader, "Prompt", []string{"default"})
-	if err != nil {
-		t.Errorf("Unexpected error: %v", err)
-	}
-	if len(result) != 3 || result[0] != "a" || result[1] != "b" || result[2] != "c" {
-		t.Errorf("Unexpected result: %v", result)
-	}
-
-	// Test empty input falls back
-	input = "\n"
-	reader = bufio.NewReader(bytes.NewBufferString(input))
-	result, err = promptStringList(reader, "Prompt", []string{"default"})
-	if err != nil {
-		t.Errorf("Unexpected error: %v", err)
-	}
-	if len(result) != 1 || result[0] != "default" {
-		t.Errorf("Unexpected result: %v", result)
-	}
-}
-
-func TestPromptContextSize(t *testing.T) {
-	reader := bufio.NewReader(bytes.NewBufferString("4096\n"))
-	n, err := promptContextSize(reader, 2048)
-	if err != nil || n != 4096 {
-		t.Fatalf("expected 4096, got %d (err: %v)", n, err)
-	}
-
-	reader = bufio.NewReader(bytes.NewBufferString("not-a-number\n"))
-	n, err = promptContextSize(reader, 2048)
-	if err != nil || n != 2048 {
-		t.Fatalf("expected fallback 2048, got %d (err: %v)", n, err)
-	}
-
-	reader = bufio.NewReader(bytes.NewBufferString("0\n"))
-	n, err = promptContextSize(reader, 2048)
-	if err != nil || n != 2048 {
-		t.Fatalf("expected fallback 2048, got %d (err: %v)", n, err)
-	}
-}
-
-func TestPromptIgnores(t *testing.T) {
-	reader := bufio.NewReader(bytes.NewBufferString("foo, bar\n"))
-	res, err := promptIgnores(reader, []string{"default"})
-	if err != nil || len(res) != 2 || res[0] != "foo" || res[1] != "bar" {
-		t.Fatalf("expected [foo, bar], got %v (err: %v)", res, err)
-	}
-
-	reader = bufio.NewReader(bytes.NewBufferString("\n"))
-	res, err = promptIgnores(reader, []string{"default"})
-	if err != nil || len(res) != 1 || res[0] != "default" {
-		t.Fatalf("expected [default], got %v (err: %v)", res, err)
-	}
-
-	reader = bufio.NewReader(bytes.NewBufferString("clear\n"))
-	res, err = promptIgnores(reader, []string{"default"})
-	if err != nil || len(res) != 0 {
-		t.Fatalf("expected [], got %v (err: %v)", res, err)
-	}
-}
-
-func TestLoadInitialSetupConfig(t *testing.T) {
-	tmp := t.TempDir()
-	cfg := loadInitialSetupConfig(tmp)
-	if cfg.ModelID == "" || cfg.OllamaNumCtx <= 0 || cfg.QuickstartPrompt == "" {
-		t.Fatalf("expected non-empty defaults, got %+v", cfg)
-	}
-
-	testCfg := &config.Config{
-		ModelID:      "custom-model",
-		OllamaNumCtx: 8192,
-	}
-	if err := config.SaveConfig(tmp, testCfg); err != nil {
-		t.Fatalf("failed to save config: %v", err)
-	}
-	loaded := loadInitialSetupConfig(tmp)
-	if loaded.ModelID != "custom-model" || loaded.OllamaNumCtx != 8192 || loaded.QuickstartPrompt != config.DefaultQuickstartPrompt {
-		t.Fatalf("expected custom values and default prompts, got %+v", loaded)
-	}
-}
-
-func TestRunSetupFlow(t *testing.T) {
-	t.Run("default values", func(t *testing.T) {
-		tmp := t.TempDir()
-		input := "\n\n\n\n\n\n"
-		reader := bufio.NewReader(bytes.NewBufferString(input))
-		err := runSetupFlowWithReader(reader, tmp)
-		if err != nil {
-			t.Fatalf("unexpected error running setup flow: %v", err)
-		}
-
-		cfg, err := config.LoadConfig(tmp)
-		if err != nil {
-			t.Fatalf("expected config to be saved: %v", err)
-		}
-		if cfg.ModelID != config.OllamaDefaultModelID {
-			t.Errorf("expected default model ID, got %s", cfg.ModelID)
-		}
-		if cfg.Language != "" {
-			t.Errorf("expected empty default language, got %s", cfg.Language)
-		}
-		if cfg.QuickstartPrompt != config.DefaultQuickstartPrompt {
-			t.Errorf("expected default quickstart prompt, got %s", cfg.QuickstartPrompt)
-		}
-	})
-
-	t.Run("custom language", func(t *testing.T) {
-		tmp := t.TempDir()
-		input := "\n\n\n\n\nSpanish\n"
-		reader := bufio.NewReader(bytes.NewBufferString(input))
-		err := runSetupFlowWithReader(reader, tmp)
-		if err != nil {
-			t.Fatalf("unexpected error running setup flow: %v", err)
-		}
-
-		cfg, err := config.LoadConfig(tmp)
-		if err != nil {
-			t.Fatalf("expected config to be saved: %v", err)
-		}
-		if cfg.Language != "Spanish" {
-			t.Errorf("expected language Spanish, got %s", cfg.Language)
-		}
-	})
-}
-
-func TestSearchAndReadCmd(t *testing.T) {
-	tmp := t.TempDir()
+func chdirTemp(t *testing.T, dir string) {
+	t.Helper()
 	origDir, err := os.Getwd()
 	if err != nil {
-		t.Fatalf("failed to get cwd: %v", err)
+		t.Fatalf("getwd: %v", err)
 	}
-	if err := os.Chdir(tmp); err != nil {
-		t.Fatalf("failed to chdir: %v", err)
+	if err := os.Chdir(dir); err != nil {
+		t.Fatalf("chdir %s: %v", dir, err)
 	}
-	defer func() {
+	t.Cleanup(func() {
 		_ = os.Chdir(origDir)
 		RootCmd.SetOut(nil)
 		RootCmd.SetErr(nil)
-	}()
+		RootCmd.SetIn(nil)
+		resetFlags()
+	})
+}
 
-	modDir := filepath.Join(tmp, "wiki", "modules", "internal", "engine")
-	if err := os.MkdirAll(modDir, 0755); err != nil {
-		t.Fatalf("failed to mkdir: %v", err)
-	}
+func newFakeOllamaServer(t *testing.T) *httptest.Server {
+	t.Helper()
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/tags":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"models": []map[string]any{
+					{
+						"name": "qwen4:35b-a3b",
+						"size": int64(36_980_000_000),
+						"details": map[string]any{
+							"parameter_size":     "56.4B",
+							"quantization_level": "Q4_K_M",
+						},
+					},
+				},
+			})
+		case "/api/show":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"capabilities": []string{"completion", "thinking"},
+				"thinking": map[string]any{
+					"values":  []any{false, "low", "high"},
+					"default": "high",
+				},
+				"parameters": "temperature 1\ntop_p 0.95\n",
+				"model_info": map[string]any{
+					"qwen4exp.context_length": 1048576,
+				},
+			})
+		case "/api/chat":
+			enc := json.NewEncoder(w)
+			_ = enc.Encode(map[string]any{
+				"message": map[string]any{
+					"role":    "assistant",
+					"content": "## Purpose & Responsibilities\n\nGenerated test documentation.\n\n## Component Roles\n\n- `main.go`: Entrypoint.\n",
+				},
+				"done": false,
+			})
+			_ = enc.Encode(map[string]any{
+				"message":              map[string]any{"role": "assistant", "content": ""},
+				"done":                 true,
+				"done_reason":          "stop",
+				"prompt_eval_count":    120,
+				"eval_count":           30,
+				"load_duration":        int64(10_000_000),
+				"prompt_eval_duration": int64(20_000_000),
+				"eval_duration":        int64(500_000_000),
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+}
 
-	docContent := "> **Module:** `internal/engine` | **Source Files:** `chunking.go`\n\n" +
-		"# internal/engine\n\n" +
-		"## Text Reduction\n\n" +
-		"Uses `chunkTextWithOverlap` to split large source files.\n\n" +
-		"## Cache Persistence\n\n" +
-		"Stores SHA-256 hashes in `.metadata.json`.\n"
-	if err := os.WriteFile(filepath.Join(modDir, "README.md"), []byte(docContent), 0644); err != nil {
-		t.Fatalf("failed to write doc: %v", err)
-	}
+func TestRootFlags(t *testing.T) {
+	resetFlags()
+	t.Cleanup(resetFlags)
 
-	var searchBuf bytes.Buffer
-	RootCmd.SetOut(&searchBuf)
-	RootCmd.SetArgs([]string{"search", "--path", "chunking.go", "--limit", "3", "chunkTextWithOverlap"})
+	var out bytes.Buffer
+	RootCmd.SetOut(&out)
+	RootCmd.SetArgs([]string{
+		"--model", "qwen4:35b-a3b",
+		"--ollama-url", "http://127.0.0.1:11434",
+		"--num-ctx", "32768",
+		"--effort", "low",
+		"--docs-dir", "docs",
+		"--language", "Spanish",
+		"help",
+	})
 	if err := RootCmd.Execute(); err != nil {
-		t.Fatalf("search command failed: %v", err)
-	}
-	searchOut := searchBuf.String()
-	if !strings.Contains(searchOut, "modules/internal/engine/README.md#text-reduction") {
-		t.Errorf("expected search output to contain target anchor, got:\n%s", searchOut)
-	}
-	if !strings.Contains(searchOut, "Heading: Text Reduction") {
-		t.Errorf("expected search output to contain heading, got:\n%s", searchOut)
+		t.Fatalf("RootCmd help failed: %v", err)
 	}
 
-	var readBuf bytes.Buffer
-	RootCmd.SetOut(&readBuf)
-	RootCmd.SetArgs([]string{"read", "modules/internal/engine/README.md#text-reduction"})
+	flags := cliFlags("off")
+	if flags.Model != "qwen4:35b-a3b" ||
+		flags.OllamaURL != "http://127.0.0.1:11434" ||
+		flags.NumCtx != "32768" ||
+		flags.ReasoningEffort != "low" ||
+		flags.ExtractReasoningEffort != "off" ||
+		flags.DocsDir != "docs" ||
+		flags.Language != "Spanish" {
+		t.Errorf("unexpected resolved CLI flags: %+v", flags)
+	}
+}
+
+func TestSetupFlowWithFakeOllama(t *testing.T) {
+	srv := newFakeOllamaServer(t)
+	defer srv.Close()
+
+	tmp := t.TempDir()
+	input := strings.Join([]string{
+		srv.URL,     // Ollama URL
+		"1",         // Select model #1 from /api/tags
+		"auto",      // num_ctx
+		"low",       // reasoning_effort
+		"off",       // extract_reasoning_effort
+		"wiki",      // docs_dir
+		"English",   // language
+		"tmp, dist", // ignores
+	}, "\n") + "\n"
+
+	var out bytes.Buffer
+	if err := RunSetupFlow(context.Background(), tmp, strings.NewReader(input), &out); err != nil {
+		t.Fatalf("RunSetupFlow failed: %v", err)
+	}
+
+	output := out.String()
+	if !strings.Contains(output, "[1] qwen4:35b-a3b") {
+		t.Errorf("expected model list in setup output:\n%s", output)
+	}
+	if !strings.Contains(output, "ctx=32768/1048576") || !strings.Contains(output, "Thinking: values=[false, low, high]") {
+		t.Errorf("expected inspected profile summary in setup output:\n%s", output)
+	}
+
+	cfg, err := config.Load(tmp)
+	if err != nil {
+		t.Fatalf("load saved config: %v", err)
+	}
+	if cfg.Model != "qwen4:35b-a3b" || cfg.OllamaURL != srv.URL || cfg.NumCtx != "auto" || cfg.ReasoningEffort != "low" || cfg.ExtractReasoningEffort != "off" {
+		t.Errorf("unexpected saved config: %+v", cfg)
+	}
+	if len(cfg.Ignore) != 2 || cfg.Ignore[0] != "tmp" || cfg.Ignore[1] != "dist" {
+		t.Errorf("unexpected ignore list: %v", cfg.Ignore)
+	}
+}
+
+func runRootCmd(t *testing.T, args ...string) string {
+	t.Helper()
+	var buf bytes.Buffer
+	RootCmd.SetOut(&buf)
+	RootCmd.SetArgs(args)
 	if err := RootCmd.Execute(); err != nil {
-		t.Fatalf("read command failed: %v", err)
+		t.Fatalf("command %v failed: %v", args, err)
 	}
-	readOut := readBuf.String()
-	if !strings.HasPrefix(readOut, "## Text Reduction") || !strings.Contains(readOut, "chunkTextWithOverlap") {
-		t.Errorf("unexpected read output:\n%s", readOut)
+	return buf.String()
+}
+
+func assertContainsAll(t *testing.T, got string, wants ...string) {
+	t.Helper()
+	for _, want := range wants {
+		if !strings.Contains(got, want) {
+			t.Errorf("expected output to contain %q, got:\n%s", want, got)
+		}
 	}
-	if strings.Contains(readOut, "Cache Persistence") {
-		t.Errorf("expected read output to stop before next H2 section, got:\n%s", readOut)
+}
+
+func setupTempCLIRepo(t *testing.T, ollamaURL string) string {
+	t.Helper()
+	tmp := t.TempDir()
+	initGit := exec.Command("git", "init")
+	initGit.Dir = tmp
+	if out, err := initGit.CombinedOutput(); err != nil {
+		t.Fatalf("git init failed: %v (%s)", err, string(out))
+	}
+	if err := os.WriteFile(filepath.Join(tmp, "go.mod"), []byte("module example.com/cli\n\ngo 1.26.11\n"), 0644); err != nil {
+		t.Fatalf("write go.mod: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(tmp, "main.go"), []byte("package main\n\nfunc main() {}\n"), 0644); err != nil {
+		t.Fatalf("write main.go: %v", err)
+	}
+	if err := config.Save(tmp, config.Config{
+		Model:     "qwen4:35b-a3b",
+		OllamaURL: ollamaURL,
+	}); err != nil {
+		t.Fatalf("save config: %v", err)
+	}
+	return tmp
+}
+
+func TestGenerateSearchReadAndCacheCommands(t *testing.T) {
+	srv := newFakeOllamaServer(t)
+	defer srv.Close()
+
+	tmp := setupTempCLIRepo(t, srv.URL)
+	chdirTemp(t, tmp)
+
+	assertContainsAll(t, runRootCmd(t, "cache", "stats"), "Cache is empty")
+	assertContainsAll(t, runRootCmd(t, "generate"), "Done: wrote 4 doc(s)", "3 calls")
+	assertContainsAll(t, runRootCmd(t, "generate"), "0 calls", "module=1/1 hits")
+	assertContainsAll(t, runRootCmd(t, "search", "-p", "main.go", "-n", "3", "Generated test documentation"), "modules/root.md#purpose--responsibilities")
+
+	readOut := runRootCmd(t, "read", "modules/root.md", "-s", "Component Roles")
+	if !strings.HasPrefix(readOut, "## Component Roles") {
+		t.Errorf("unexpected read -s prefix:\n%s", readOut)
+	}
+	assertContainsAll(t, readOut, "Entrypoint.")
+
+	assertContainsAll(t, runRootCmd(t, "cache", "stats"), "Entries: 3")
+	assertContainsAll(t, runRootCmd(t, "cache", "clean"), "Removed 3 cached entries.")
+
+	store, err := cache.Open(tmp)
+	if err != nil {
+		t.Fatalf("open cache: %v", err)
+	}
+	after, err := store.Stats()
+	if err != nil || after.Entries != 0 {
+		t.Errorf("expected 0 entries after clean, got %+v (err=%v)", after, err)
 	}
 }

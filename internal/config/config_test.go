@@ -5,151 +5,220 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/arrase/code-reducer/internal/ollama"
 )
 
-func TestLoadConfig(t *testing.T) {
-	t.Run("non-existent file", func(t *testing.T) {
-		_, err := LoadConfig(t.TempDir())
-		if err == nil {
-			t.Fatal("expected error, got nil")
-		}
-	})
+func TestSaveMinimalYAMLOmitsEmptyOptionalSections(t *testing.T) {
+	dir := t.TempDir()
+	cfg := Default()
+	cfg.Model = "qwen4:35b-a3b"
 
-	t.Run("valid file", func(t *testing.T) {
-		dir := t.TempDir()
-		cfg := &Config{ModelID: "test-model", Language: "Spanish"}
-		err := SaveConfig(dir, cfg)
-		if err != nil {
-			t.Fatalf("failed to save config: %v", err)
-		}
+	if err := Save(dir, cfg); err != nil {
+		t.Fatalf("Save failed: %v", err)
+	}
+	if !Exists(dir) {
+		t.Fatal("expected config file to exist")
+	}
 
-		loaded, err := LoadConfig(dir)
-		if err != nil {
-			t.Fatalf("failed to load config: %v", err)
-		}
-		if loaded.ModelID != "test-model" {
-			t.Errorf("expected test-model, got %s", loaded.ModelID)
-		}
-		if loaded.Language != "Spanish" {
-			t.Errorf("expected Spanish, got %s", loaded.Language)
-		}
-	})
-
-	t.Run("invalid YAML", func(t *testing.T) {
-		dir := t.TempDir()
-		err := os.WriteFile(filepath.Join(dir, ConfigFileName), []byte("invalid: yaml: content:"), 0644)
-		if err != nil {
-			t.Fatalf("failed to write test file: %v", err)
-		}
-
-		_, err = LoadConfig(dir)
-		if err == nil {
-			t.Fatal("expected error, got nil")
-		}
-	})
-}
-
-func TestResolveConfig(t *testing.T) {
-	t.Run("valid config resolution order", func(t *testing.T) {
-		dir := t.TempDir()
-		if err := SaveConfig(dir, &Config{OllamaNumCtx: 2048, ModelID: "yaml-model", Language: "yaml-lang"}); err != nil {
-			t.Fatalf("failed to save config: %v", err)
-		}
-
-		t.Setenv(OllamaNumCtxEnvKey, "4096")
-		t.Setenv(CodeReducerModelIDEnvKey, "env-model")
-		t.Setenv(CodeReducerLanguageEnvKey, "env-lang")
-
-		resolved := mustResolveConfig(t, dir, "flag-model", "8192", "flag-lang")
-		assertConfigField(t, "OllamaNumCtx", resolved.OllamaNumCtx, 8192)
-		assertConfigField(t, "ModelID", resolved.ModelID, "flag-model")
-		assertConfigField(t, "Language", resolved.Language, "flag-lang")
-		assertConfigField(t, "QuickstartPrompt", resolved.QuickstartPrompt, DefaultQuickstartPrompt)
-	})
-
-	t.Run("language 4-tier resolution", func(t *testing.T) {
-		dir := t.TempDir()
-
-		// Tier 4: Default ("")
-		assertResolvedLanguage(t, dir, "", "")
-
-		// Tier 3: YAML config
-		if err := SaveConfig(dir, &Config{Language: "Spanish"}); err != nil {
-			t.Fatalf("failed to save config: %v", err)
-		}
-		assertResolvedLanguage(t, dir, "", "Spanish")
-
-		// Tier 2: Environment variable overrides YAML
-		t.Setenv(CodeReducerLanguageEnvKey, "French")
-		assertResolvedLanguage(t, dir, "", "French")
-
-		// Tier 1: CLI flag overrides Env and YAML
-		assertResolvedLanguage(t, dir, "German", "German")
-	})
-
-	t.Run("fail fast on invalid num ctx env", func(t *testing.T) {
-		t.Setenv(OllamaNumCtxEnvKey, "invalid")
-		assertResolveError(t, t.TempDir(), "", "", "")
-	})
-
-	t.Run("fail fast on zero num ctx env", func(t *testing.T) {
-		t.Setenv(OllamaNumCtxEnvKey, "0")
-		assertResolveError(t, t.TempDir(), "", "", "")
-	})
-
-	t.Run("fail fast on invalid num ctx flag", func(t *testing.T) {
-		assertResolveError(t, t.TempDir(), "", "invalid", "")
-	})
-
-	t.Run("resolve base url from env", func(t *testing.T) {
-		t.Setenv(OllamaBaseURLEnvKey, "http://custom-ollama:11434")
-		resolved := mustResolveConfig(t, t.TempDir(), "", "", "")
-		assertConfigField(t, "OllamaBaseURL", resolved.OllamaBaseURL, "http://custom-ollama:11434")
-	})
-}
-
-func mustResolveConfig(t *testing.T, dir, flagModel, flagCtx, flagLang string) *Config {
-	t.Helper()
-	resolved, err := ResolveConfig(dir, flagModel, flagCtx, flagLang)
+	raw, err := os.ReadFile(Path(dir))
 	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
+		t.Fatalf("read saved yaml: %v", err)
 	}
-	return resolved
+	text := string(raw)
+
+	for _, forbidden := range []string{"ignore:", "sampling:", "extra_instructions:", "prompts:"} {
+		if strings.Contains(text, forbidden) {
+			t.Errorf("minimal saved YAML should omit %q, got:\n%s", forbidden, text)
+		}
+	}
+	if !strings.Contains(text, "model: qwen4:35b-a3b") {
+		t.Errorf("saved YAML missing model field:\n%s", text)
+	}
+
+	loaded, err := Load(dir)
+	if err != nil {
+		t.Fatalf("Load failed: %v", err)
+	}
+	if loaded.Model != "qwen4:35b-a3b" || loaded.NumCtx != "auto" || loaded.ReasoningEffort != "low" || loaded.ExtractReasoningEffort != "off" {
+		t.Fatalf("roundtrip mismatch: %+v", loaded)
+	}
 }
 
-func assertResolveError(t *testing.T, dir, flagModel, flagCtx, flagLang string) {
-	t.Helper()
-	if _, err := ResolveConfig(dir, flagModel, flagCtx, flagLang); err == nil {
-		t.Fatal("expected error, got nil")
+func TestLoadAcceptsYAMLIntAndStringNumCtx(t *testing.T) {
+	cases := []struct {
+		name string
+		yaml string
+		want string
+	}{
+		{name: "unquoted int", yaml: "model: m\nnum_ctx: 32768\n", want: "32768"},
+		{name: "quoted int", yaml: "model: m\nnum_ctx: \"16384\"\n", want: "16384"},
+		{name: "auto keyword", yaml: "model: m\nnum_ctx: auto\n", want: "auto"},
+		{name: "max keyword", yaml: "model: m\nnum_ctx: max\n", want: "max"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			if err := os.WriteFile(filepath.Join(dir, ConfigFileName), []byte(tc.yaml), 0600); err != nil {
+				t.Fatalf("write yaml: %v", err)
+			}
+
+			resolved, err := Resolve(dir, CLIFlags{})
+			if err != nil {
+				t.Fatalf("Resolve failed: %v", err)
+			}
+			if resolved.NumCtx != tc.want {
+				t.Fatalf("NumCtx = %q, want %q", resolved.NumCtx, tc.want)
+			}
+		})
 	}
 }
 
-func assertConfigField[T comparable](t *testing.T, name string, got, want T) {
-	t.Helper()
-	if got != want {
-		t.Errorf("%s: expected %v, got %v", name, want, got)
+func TestResolveFourTierPrecedence(t *testing.T) {
+	dir := t.TempDir()
+
+	// Clear env vars that might exist in the developer's environment.
+	for _, k := range []string{
+		EnvModel, EnvOllamaURL, EnvOllamaHost, EnvNumCtx,
+		EnvKeepAlive, EnvReasoningEffort, EnvExtractReasoningEffort,
+		EnvDocsDir, EnvLanguage,
+	} {
+		t.Setenv(k, "")
+	}
+
+	// Tier 4: Defaults (no config file, no env, no flags).
+	defCfg, err := Resolve(dir, CLIFlags{})
+	if err != nil {
+		t.Fatalf("Resolve defaults failed: %v", err)
+	}
+	if defCfg.OllamaURL != DefaultOllamaURL || defCfg.NumCtx != DefaultNumCtx ||
+		defCfg.KeepAlive != DefaultKeepAlive || defCfg.ReasoningEffort != DefaultReasoningEffort ||
+		defCfg.ExtractReasoningEffort != DefaultExtractReasoningEffort ||
+		defCfg.DocsDir != DefaultDocsDir || defCfg.Language != DefaultLanguage {
+		t.Fatalf("unexpected defaults: %+v", defCfg)
+	}
+
+	// Tier 3: .code-reducer.yaml overrides defaults (including explicit zero sampling param).
+	temp := 0.7
+	minP := 0.0
+	yamlCfg := Config{
+		Model:                  "yaml-model",
+		OllamaURL:              "http://yaml-host:11434",
+		NumCtx:                 "16384",
+		KeepAlive:              "20m",
+		ReasoningEffort:        "medium",
+		ExtractReasoningEffort: "low",
+		DocsDir:                "docs/",
+		Language:               "Spanish",
+		Ignore:                 []string{"dist", "dist", "  ", "build"},
+		Sampling:               ollama.SamplingParams{Temperature: &temp, MinP: &minP},
+		ExtraInstructions:      "Prefer tables.",
+		Prompts:                PromptOverrides{Module: "Custom module prompt"},
+	}
+	if err := Save(dir, yamlCfg); err != nil {
+		t.Fatalf("Save yamlCfg: %v", err)
+	}
+
+	tier3, err := Resolve(dir, CLIFlags{})
+	if err != nil {
+		t.Fatalf("Resolve tier 3 failed: %v", err)
+	}
+	if tier3.Model != "yaml-model" || tier3.OllamaURL != "http://yaml-host:11434" ||
+		tier3.NumCtx != "16384" || tier3.KeepAlive != "20m" ||
+		tier3.ReasoningEffort != "medium" || tier3.ExtractReasoningEffort != "low" ||
+		tier3.DocsDir != "docs" || tier3.Language != "Spanish" ||
+		len(tier3.Ignore) != 2 || tier3.Sampling.Temperature == nil || *tier3.Sampling.Temperature != 0.7 ||
+		tier3.Sampling.MinP == nil || *tier3.Sampling.MinP != 0 ||
+		tier3.Prompts.Module != "Custom module prompt" {
+		t.Fatalf("unexpected tier 3 config: %+v", tier3)
+	}
+
+	// Tier 2: Env vars override YAML (including OLLAMA_HOST normalization & CODE_REDUCER_OLLAMA_URL priority).
+	t.Setenv(EnvModel, "env-model")
+	t.Setenv(EnvOllamaHost, "127.0.0.1:11435")
+	t.Setenv(EnvNumCtx, "max")
+	t.Setenv(EnvReasoningEffort, "high")
+	t.Setenv(EnvLanguage, "French")
+
+	tier2Host, err := Resolve(dir, CLIFlags{})
+	if err != nil {
+		t.Fatalf("Resolve tier 2 (OLLAMA_HOST) failed: %v", err)
+	}
+	if tier2Host.Model != "env-model" || tier2Host.OllamaURL != "http://127.0.0.1:11435" ||
+		tier2Host.NumCtx != "max" || tier2Host.ReasoningEffort != "high" || tier2Host.Language != "French" {
+		t.Fatalf("unexpected tier 2 config: %+v", tier2Host)
+	}
+
+	t.Setenv(EnvOllamaURL, "https://ollama.internal/")
+	tier2URL, err := Resolve(dir, CLIFlags{})
+	if err != nil {
+		t.Fatalf("Resolve tier 2 (CODE_REDUCER_OLLAMA_URL) failed: %v", err)
+	}
+	if tier2URL.OllamaURL != "https://ollama.internal" {
+		t.Fatalf("CODE_REDUCER_OLLAMA_URL should override OLLAMA_HOST, got %q", tier2URL.OllamaURL)
+	}
+
+	// Tier 1: CLI flags override env vars and YAML.
+	tier1, err := Resolve(dir, CLIFlags{
+		Model:           "flag-model",
+		OllamaURL:       "http://flag-host:11434/",
+		NumCtx:          "65536",
+		ReasoningEffort: "off",
+		Language:        "German",
+	})
+	if err != nil {
+		t.Fatalf("Resolve tier 1 failed: %v", err)
+	}
+	if tier1.Model != "flag-model" || tier1.OllamaURL != "http://flag-host:11434" ||
+		tier1.NumCtx != "65536" || tier1.ReasoningEffort != "off" || tier1.Language != "German" {
+		t.Fatalf("unexpected tier 1 config: %+v", tier1)
 	}
 }
 
-func assertResolvedLanguage(t *testing.T, dir, flagLang, want string) {
-	t.Helper()
-	resolved := mustResolveConfig(t, dir, "", "", flagLang)
-	assertConfigField(t, "Language", resolved.Language, want)
+func TestResolveValidationErrors(t *testing.T) {
+	t.Run("invalid num_ctx in flag", func(t *testing.T) {
+		_, err := Resolve(t.TempDir(), CLIFlags{NumCtx: "invalid"})
+		if err == nil {
+			t.Fatal("expected error for invalid num_ctx")
+		}
+	})
+
+	t.Run("zero num_ctx in env", func(t *testing.T) {
+		t.Setenv(EnvNumCtx, "0")
+		_, err := Resolve(t.TempDir(), CLIFlags{})
+		if err == nil {
+			t.Fatal("expected error for zero num_ctx")
+		}
+	})
+
+	t.Run("corrupted yaml fails fast", func(t *testing.T) {
+		dir := t.TempDir()
+		if err := os.WriteFile(Path(dir), []byte("model: [unclosed"), 0600); err != nil {
+			t.Fatalf("write bad yaml: %v", err)
+		}
+		if _, err := Resolve(dir, CLIFlags{}); err == nil {
+			t.Fatal("expected error for invalid YAML")
+		}
+	})
 }
 
-func TestLanguageInstruction(t *testing.T) {
-	if got := LanguageInstruction(""); got != "" {
-		t.Errorf("expected empty string for empty language, got %q", got)
+func TestNormalizeOllamaURL(t *testing.T) {
+	cases := []struct {
+		raw  string
+		want string
+	}{
+		{"", DefaultOllamaURL},
+		{":11434", "http://localhost:11434"},
+		{"localhost:11434/", "http://localhost:11434"},
+		{"127.0.0.1:11435", "http://127.0.0.1:11435"},
+		{"[::1]:11434", "http://[::1]:11434"},
+		{"ollama.example.com:11434", "https://ollama.example.com:11434"},
+		{"http://192.168.1.10:11434/", "http://192.168.1.10:11434"},
 	}
-	if got := LanguageInstruction("   "); got != "" {
-		t.Errorf("expected empty string for whitespace language, got %q", got)
-	}
-
-	got := LanguageInstruction("Spanish")
-	if !strings.Contains(got, "Write all documentation prose, headings, and table descriptions in Spanish.") {
-		t.Errorf("missing language prose instruction in %q", got)
-	}
-	if !strings.Contains(got, "Keep all code identifiers, function signatures, file paths, CLI commands, environment variables, and Mermaid syntax keywords unchanged.") {
-		t.Errorf("missing identifier preservation instruction in %q", got)
+	for _, tc := range cases {
+		if got := normalizeOllamaURL(tc.raw); got != tc.want {
+			t.Errorf("normalizeOllamaURL(%q) = %q, want %q", tc.raw, got, tc.want)
+		}
 	}
 }
