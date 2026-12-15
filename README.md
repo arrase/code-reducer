@@ -34,7 +34,7 @@ Built for **private, local-first workflows**, Code-Reducer pairs offline static 
 
 ### Prerequisites
 
-* **Go**: `1.26.11` or compatible Go 1.26+ toolchain (if building from source).
+* **Go**: `1.26.12` or compatible Go 1.26+ toolchain (if building from source).
 * **Ollama**: Running locally or over HTTP with a completion-capable model pulled (for example, `qwen4:35b-a3b`).
 * **Git**: Target directory must be inside a Git work tree when running `generate`.
 

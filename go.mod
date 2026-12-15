@@ -1,6 +1,6 @@
 module github.com/arrase/code-reducer
 
-go 1.26.11
+go 1.26.12
 
 require (
 	github.com/mattn/go-isatty v0.0.24
